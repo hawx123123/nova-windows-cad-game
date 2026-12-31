@@ -96,10 +96,10 @@ index 9b872df..a015a9e 100644
    bool add_space_prefix_ = true;
    std::vector<float> scores_;
 diff --git a/nova-lm/nova_lm.cc b/nova-lm/nova_lm.cc
-index 153952d..a8bc2ad 100644
+index 153952d..a4df8d2 100644
 --- a/nova-lm/nova_lm.cc
 +++ b/nova-lm/nova_lm.cc
-@@ -5662,10 +5662,152 @@ class NovaLmFilter : public rime::Filter {
+@@ -5662,10 +5662,159 @@ class NovaLmFilter : public rime::Filter {
    size_t last_out_blocks_ = 0;
  };
  
@@ -121,13 +121,17 @@ index 153952d..a8bc2ad 100644
 +    if (prop.empty()) return translation;
 +    ctx->set_property("nova_mixed_candidates", "");
 +
-+    // Format: `<zh_text>\x1e<mix_text>\x1e<mix_tree_escaped>`
++    // Format: `<zh_text>\x1e<mix_text>\x1e<mix_tree_escaped>[\x1e<span_meta>]`
 +    const size_t p1 = prop.find('\x1e');
 +    const size_t p2 = p1 == string::npos ? string::npos : prop.find('\x1e', p1 + 1);
 +    if (p1 == string::npos || p2 == string::npos) return translation;
++    const size_t p3 = prop.find('\x1e', p2 + 1);
 +    const string zh_text = prop.substr(0, p1);
 +    const string mix_text = prop.substr(p1 + 1, p2 - p1 - 1);
-+    string mix_tree = prop.substr(p2 + 1);
++    string mix_tree = (p3 == string::npos)
++                          ? prop.substr(p2 + 1)
++                          : prop.substr(p2 + 1, p3 - p2 - 1);
++    const string span_meta = (p3 == string::npos) ? string() : prop.substr(p3 + 1);
 +    if (zh_text.empty() || mix_text.empty() || zh_text == mix_text) return translation;
 +
 +    // Unescape \n inside mix_tree (Lua escapes newline as \x1d).
@@ -239,6 +243,9 @@ index 153952d..a8bc2ad 100644
 +      ctx->set_property("nova_tree", mix_tree);
 +      ctx->set_property("nova_tree_input", ctx->input());
 +    }
++    if (!span_meta.empty()) {
++      ctx->set_property("nova_mixed_locked", span_meta);
++    }
 +    return out;
 +  }
 +};
@@ -253,56 +260,72 @@ index 153952d..a8bc2ad 100644
  
  static void rime_nova_lm_finalize() {
 diff --git a/nova-schema/lua/nova_english.lua b/nova-schema/lua/nova_english.lua
-index 5f09851..c11bd41 100644
+index 5f09851..82fe692 100644
 --- a/nova-schema/lua/nova_english.lua
 +++ b/nova-schema/lua/nova_english.lua
-@@ -512,21 +512,168 @@ local function lexicon_run(env, units)
+@@ -512,38 +512,377 @@ local function lexicon_run(env, units)
      return parts
  end
  
 --- 全拼的首选该不该换成英文：返回 (纯英文字符串, nil) 或 (nil, 中英混输分段列表)。
-+-- Build parts array replacing units[a..b] with an English/letter span `en_text`.
-+local function build_span_parts(env, units, a, b, en_text)
-+    local offsets, c = {}, 0
++-- Build parts array replacing multiple sorted, non-overlapping unit spans
++-- `en_spans = { { a=..., b=..., text=..., r0=..., r1=... }, ... }` with English.
++-- Also returns normalized `locked_spans = { { r0=..., r1=..., text=... }, ... }`.
++local function build_multi_span_parts(env, units, en_spans)
++    if not en_spans or #en_spans == 0 then return nil, nil end
++    local offsets, raw_off, c, r = {}, {}, 0, 0
 +    for i, u in ipairs(units) do
 +        offsets[i] = c
++        raw_off[i] = r
 +        c = c + #u.code
++        r = r + #u.raw
 +    end
 +    offsets[#units + 1] = c
-+    local parts = {}
-+    if a > 1 then
++    raw_off[#units + 1] = r
++
++    local parts, locked, cur = {}, {}, 1
++    local function add_cn(from_u, to_u)
++        if from_u > to_u then return true end
 +        local cn_units, sub = {}, {}
-+        for i = 1, a - 1 do
++        for i = from_u, to_u do
 +            cn_units[#cn_units + 1] = { c0 = offsets[i], c1 = offsets[i + 1], code = units[i].code }
 +            sub[#sub + 1] = units[i].code
 +        end
 +        local sub_code = table.concat(sub)
 +        local t = translate(env, sub_code)
-+        if not t then return nil end
-+        parts[#parts + 1] = { c0 = offsets[1], c1 = offsets[a], code = sub_code, cn_units = cn_units, text = t }
++        if not t then return false end
++        parts[#parts + 1] = { c0 = offsets[from_u], c1 = offsets[to_u + 1], code = sub_code, cn_units = cn_units, text = t }
++        return true
 +    end
-+    parts[#parts + 1] = { en = en_text, c0 = offsets[a], c1 = offsets[b + 1] }
-+    if b < #units then
-+        local cn_units, sub = {}, {}
-+        for i = b + 1, #units do
-+            cn_units[#cn_units + 1] = { c0 = offsets[i], c1 = offsets[i + 1], code = units[i].code }
-+            sub[#sub + 1] = units[i].code
++
++    for _, sp in ipairs(en_spans) do
++        if sp.a >= cur and sp.b <= #units then
++            if not add_cn(cur, sp.a - 1) then return nil, nil end
++            parts[#parts + 1] = { en = sp.text, c0 = offsets[sp.a], c1 = offsets[sp.b + 1],
++                                  r0 = raw_off[sp.a], r1 = raw_off[sp.b + 1] }
++            locked[#locked + 1] = { r0 = raw_off[sp.a], r1 = raw_off[sp.b + 1], text = sp.text }
++            cur = sp.b + 1
 +        end
-+        local sub_code = table.concat(sub)
-+        local t = translate(env, sub_code)
-+        if not t then return nil end
-+        parts[#parts + 1] = { c0 = offsets[b + 1], c1 = offsets[#units + 1], code = sub_code, cn_units = cn_units, text = t }
 +    end
-+    return parts
++    if cur <= #units then
++        if not add_cn(cur, #units) then return nil, nil end
++    end
++    return parts, locked
 +end
 +
-+-- High-confidence contextual single-letter & AI compounds inside clean pinyin
++-- Build parts array replacing a single unit span units[a..b] with `en_text`.
++local function build_span_parts(env, units, a, b, en_text)
++    return build_multi_span_parts(env, units, { { a = a, b = b, text = en_text } })
++end
++
++-- High-confidence contextual single-letter & AI compounds inside pinyin
 +-- (works on both Nova stock model and bilingual single-brain models).
 +local AI_RIGHT_WORDS = {
 +    duanju = true, shipin = true, gongju = true, moxing = true, shurufa = true,
 +    huihua = true, biancheng = true, zhushou = true, kefu = true, xiezuo = true,
 +    fanyi = true, suanfa = true, sheji = true, jianji = true, shengcheng = true,
 +    ruanjian = true, yingyong = true, chanpin = true, jishu = true, shidai = true,
++    agent = true, chat = true, bot = true, app = true,
 +}
 +
 +-- Direct short tech words (3-4 letters) that are clean pinyin but almost never
@@ -321,11 +344,77 @@ index 5f09851..c11bd41 100644
 +    mini = "mini", make = "make",
 +}
 +
-+-- Contextual single-letter patterns (work whether the letter tokenized as a
-+-- clean syllable like a/e/o or as a jianpin/initial like b/c/d/f/g/h/t/x).
-+local function contextual_single_letter(env, units)
++-- Parse `raw\tr0:r1:text;...` written by nova_mixed_lm_filter when neural model chose mixed.
++local function sync_neural_locked(env, ctx)
++    local meta = ctx:get_property("nova_mixed_locked") or ""
++    if meta == "" then return end
++    ctx:set_property("nova_mixed_locked", "")
++    local raw, body = meta:match("^([^\t]+)\t(.+)$")
++    if not raw or not body then return end
++    local spans = {}
++    for item in body:gmatch("[^;]+") do
++        local r0, r1, text = item:match("^(%d+):(%d+):(.+)$")
++        if r0 and r1 and text then
++            spans[#spans + 1] = { r0 = tonumber(r0), r1 = tonumber(r1), text = text }
++        end
++    end
++    if #spans > 0 then
++        env.locked_en = { raw = raw, spans = spans }
++    end
++end
++
++-- Map previously locked byte spans (strictly before the end of prev_raw so
++-- unfinished prefixes like `laid` -> `laidao` never lock!) onto current `units`.
++local function active_locked_spans(env, word, units)
++    local mem = env.locked_en
++    if not mem or not mem.raw or not mem.spans or #mem.spans == 0 then return {} end
++    if #word < #mem.raw or word:sub(1, #mem.raw) ~= mem.raw then
++        env.locked_en = nil
++        return {}
++    end
++    local r_start, r_end = {}, {}
++    local r = 0
++    for i, u in ipairs(units) do
++        r_start[r] = i
++        r = r + #u.raw
++        r_end[r] = i
++    end
++    local out = {}
++    for _, sp in ipairs(mem.spans) do
++        -- Only lock spans that ALREADY had >=1 character typed after them in the
++        -- previous state (prevents premature locking of unfinished prefixes like
++        -- `laid` -> `laidao` or `woyongai` -> `woyongaixin`).
++        if sp.r1 < #mem.raw and sp.r1 < #word then
++            local a, b = r_start[sp.r0], r_end[sp.r1]
++            if a and b and a <= b and not (a == 1 and b == #units) then
++                out[#out + 1] = { a = a, b = b, text = sp.text, locked = true }
++            end
++        end
++    end
++    return out
++end
++
++-- Insert a non-overlapping span into `list` (sorted by `a`).
++local function try_add_span(list, a, b, text)
++    for _, s in ipairs(list) do
++        if not (b < s.a or a > s.b) then return false end
++    end
++    list[#list + 1] = { a = a, b = b, text = text }
++    table.sort(list, function(x, y) return x.a < y.a end)
++    return true
++end
++
++-- Collect ALL high-confidence direct English spans across the whole sentence
++-- WITHOUT requiring whole-sentence `all_clean` (so typing an incomplete tail
++-- consonant like `z` or `zh` never flips earlier `AI短剧` / `API` / `demo` back!).
++local function collect_direct_spans(env, units, seed_spans)
++    local spans = {}
++    for _, s in ipairs(seed_spans or {}) do
++        try_add_span(spans, s.a, s.b, s.text)
++    end
 +    local n = #units
-+    -- 1. Subway exit: 地铁[a-h]口 / 地铁[a-h]出口 (e.g. woyaoquditieekou -> 我要去地铁E口)
++
++    -- 1. Contextual single-letter: 地铁[a-h]口 / 地铁[a-h]出口
 +    for i = 1, n - 3 do
 +        if units[i].raw == "di" and units[i + 1].raw == "tie" then
 +            local exit_ch = units[i + 2].raw
@@ -334,7 +423,7 @@ index 5f09851..c11bd41 100644
 +                local is_kou = (next1 == "kou")
 +                local is_chukou = (next1 == "chu" and i + 4 <= n and units[i + 4].raw == "kou")
 +                if is_kou or is_chukou then
-+                    return build_span_parts(env, units, i + 2, i + 2, exit_ch:upper())
++                    try_add_span(spans, i + 2, i + 2, exit_ch:upper())
 +                end
 +            end
 +        end
@@ -344,130 +433,300 @@ index 5f09851..c11bd41 100644
 +    for i = 1, n - 1 do
 +        local a, b = units[i].raw, units[i + 1].raw
 +        if a == "b" and b == "zhan" then
-+            return build_span_parts(env, units, i, i, "B")
++            try_add_span(spans, i, i, "B")
 +        elseif a == "x" and b == "guang" then
-+            return build_span_parts(env, units, i, i, "X")
++            try_add_span(spans, i, i, "X")
 +        elseif a == "t" and b == "xu" then
-+            return build_span_parts(env, units, i, i, "T")
++            try_add_span(spans, i, i, "T")
 +        end
 +    end
-+    return nil
-+end
 +
-+-- Returns (direct_parts, neural_parts) for clean-pinyin sentences:
-+--   direct_parts: high-confidence contextual mixed split (applied immediately)
-+--   neural_parts: ambiguous mixed split for nova_mixed_lm_filter neural scoring
-+local function contextual_and_short_mixed(env, units)
-+    local n = #units
-+    -- 1. Contextual AI compound: ai + 短剧/视频/模型/工具/输入法...
++    -- 3. Contextual AI compound: ai + 短剧/视频/模型/工具/输入法...
 +    for i = 1, n - 2 do
 +        if units[i].raw == "ai" then
 +            local r2 = units[i + 1].raw .. units[i + 2].raw
 +            local r3 = (i + 3 <= n) and (r2 .. units[i + 3].raw) or ""
 +            if AI_RIGHT_WORDS[r2] or (r3 ~= "" and AI_RIGHT_WORDS[r3]) then
-+                return build_span_parts(env, units, i, i, "AI"), nil
++                try_add_span(spans, i, i, "AI")
 +            end
 +        end
 +    end
 +
-+    -- 2. Direct short tech words (api/demo/cuda) when not overlapping a Chinese word
++    -- 4. Direct short tech words (api/demo/cuda) when clean & not overlapping a Chinese word
 +    for a = 1, n - 1 do
-+        local raw = units[a].raw
++        local rsub = units[a].raw
 +        for b = a + 1, math.min(n, a + 3) do
-+            raw = raw .. units[b].raw
-+            local canon = DIRECT_SHORT_EN[raw]
++            rsub = rsub .. units[b].raw
++            local canon = DIRECT_SHORT_EN[rsub]
 +            if canon and not (a == 1 and b == n)
++                and all_clean(units, a, b)
 +                and not is_lexicon_word(env, codes(units, a, b))
 +                and not overlaps_word(env, units, a, b) then
-+                return build_span_parts(env, units, a, b, canon), nil
++                try_add_span(spans, a, b, canon)
 +            end
 +        end
 +    end
 +
-+    -- 3. Ambiguous short English words -> propose to nova_mixed_lm_filter
-+    for a = 1, n do
-+        local raw = ""
-+        for b = a, math.min(n, a + 2) do
-+            raw = raw .. units[b].raw
-+            local canon = NEURAL_SHORT_EN[raw]
-+            if canon and not (a == 1 and b == n) then
-+                local span_ok = (a == b) or (not is_lexicon_word(env, codes(units, a, b)))
-+                if span_ok then
-+                    local parts = build_span_parts(env, units, a, b, canon)
-+                    if parts then return nil, parts end
++    -- 5. Clean-pinyin 5+ letter English words (e.g. meeting/python/prompt) even if tail is incomplete
++    local found = {}
++    for a = 1, n - 1 do
++        if is_clean(units[a]) then
++            local rsub = units[a].raw
++            for b = a + 1, n do
++                if not is_clean(units[b]) then break end
++                rsub = rsub .. units[b].raw
++                if #rsub > max_len then break end
++                if #rsub >= 5 and words[rsub] and not (a == 1 and b == n) then
++                    found[#found + 1] = { a = a, b = b, raw = rsub }
 +                end
 +            end
 +        end
 +    end
++    table.sort(found, function(x, y) return #x.raw > #y.raw end)
++    for _, f in ipairs(found) do
++        if not is_lexicon_word(env, codes(units, f.a, f.b))
++            and not overlaps_word(env, units, f.a, f.b) then
++            try_add_span(spans, f.a, f.b, f.raw)
++        end
++    end
 +
++    return spans
++end
++
++-- Find an ambiguous short English span (e.g. ai/data/case/game/time) to score
++-- via nova_mixed_lm_filter, preserving any already-collected direct/locked spans.
++local function propose_neural_mixed(env, units, base_spans)
++    local n = #units
++    for a = 1, n do
++        local rsub = ""
++        for b = a, math.min(n, a + 2) do
++            rsub = rsub .. units[b].raw
++            local canon = NEURAL_SHORT_EN[rsub]
++            if canon and not (a == 1 and b == n) and all_clean(units, a, b) then
++                local span_ok = (a == b) or (not is_lexicon_word(env, codes(units, a, b)))
++                if span_ok then
++                    local merged = {}
++                    for _, s in ipairs(base_spans or {}) do merged[#merged + 1] = s end
++                    if try_add_span(merged, a, b, canon) then
++                        local parts, locked = build_multi_span_parts(env, units, merged)
++                        if parts then return parts, locked end
++                    end
++                end
++            end
++        end
++    end
 +    return nil, nil
 +end
 +
-+-- 全拼的首选该不该换成英文：返回 (纯英文字符串, 直接混输分段, 神经打分待定混输分段)。
++-- Extract locked byte spans from parts returned by build_mixed().
++local function extract_locked_from_parts(raw, units, parts)
++    local c_to_r = {}
++    local c, r = 0, 0
++    for _, u in ipairs(units) do
++        c_to_r[c] = r
++        c = c + #u.code
++        r = r + #u.raw
++    end
++    c_to_r[c] = r
++    local locked = {}
++    for _, p in ipairs(parts or {}) do
++        if p.en then
++            local r0 = p.r0 or c_to_r[p.c0]
++            local r1 = p.r1 or c_to_r[p.c1]
++            if r0 and r1 and r1 > r0 then
++                locked[#locked + 1] = { r0 = r0, r1 = r1, text = p.en }
++            end
++        end
++    end
++    return locked
++end
++
++-- Serialize locked spans as `raw\tr0:r1:text;...` for nova_mixed_lm_filter.
++local function encode_locked_meta(raw, locked)
++    if not locked or #locked == 0 then return "" end
++    local items = {}
++    for _, sp in ipairs(locked) do
++        items[#items + 1] = string.format("%d:%d:%s", sp.r0, sp.r1, sp.text)
++    end
++    return raw .. "\t" .. table.concat(items, ";")
++end
++
++-- Merge non-clean English spans found by build_mixed() with direct/locked spans
++-- so sentences mixing e.g. `AI` + `CAD` or `地铁E口` + `demo` keep EVERY English span!
++local function merge_build_mixed_spans(env, word, units, direct_spans)
++    local ok2, bm_parts = pcall(build_mixed, env, word, units)
++    if not ok2 or not bm_parts then return nil, nil end
++    if #direct_spans == 0 then
++        return bm_parts, extract_locked_from_parts(word, units, bm_parts)
++    end
++    -- Map build_mixed English spans back onto unit indices and merge with direct_spans.
++    local c_start, c_end = {}, {}
++    local c = 0
++    for i, u in ipairs(units) do
++        c_start[c] = i
++        c = c + #u.code
++        c_end[c] = i
++    end
++    local merged = {}
++    for _, s in ipairs(direct_spans) do merged[#merged + 1] = s end
++    local added = false
++    for _, p in ipairs(bm_parts) do
++        if p.en then
++            local a, b = c_start[p.c0], c_end[p.c1]
++            if a and b and a <= b then
++                if try_add_span(merged, a, b, p.en) then added = true end
++            end
++        end
++    end
++    if not added then return nil, nil end
++    return build_multi_span_parts(env, units, merged)
++end
++
++-- 全拼的首选该不该换成英文：返回 (纯英文字符串, 直接混输分段, 神经打分待定混输分段, 直接锁定列表, 神经锁定列表)。
  local function quanpin_pick(env, word, tree)
      local groups = quanpin._groups(env.engine.context)
      local ok, units = pcall(quanpin._tokenize, word, "", false, "quanpin", next(groups) and groups or nil)
 -    if not ok or not units or #units == 0 then return nil, nil end
-+    if not ok or not units or #units == 0 then return nil, nil, nil end
-+    local ok_sl, sl_parts = pcall(contextual_single_letter, env, units)
-+    if ok_sl and sl_parts then return nil, sl_parts, nil end
-     if all_clean(units, 1, #units) then
-         -- 整串是英文词、也切得成音节时，看中文是不是一个字一个字凑出来的：树里每块是一个词，
-         -- 块数等于音节数就是没有一个多字词（meeting 是「么 额 挺」、time 是「提 么」）。
-         -- 马克、那么、我们是一块，照旧中文。
+-    if all_clean(units, 1, #units) then
+-        -- 整串是英文词、也切得成音节时，看中文是不是一个字一个字凑出来的：树里每块是一个词，
+-        -- 块数等于音节数就是没有一个多字词（meeting 是「么 额 挺」、time 是「提 么」）。
+-        -- 马克、那么、我们是一块，照旧中文。
 -        if words[word] and #units >= 2 and line_count(tree) == #units then return word, nil end
-+        if words[word] and #units >= 2 and line_count(tree) == #units then return word, nil, nil end
-         local okr, parts = pcall(lexicon_run, env, units)
+-        local okr, parts = pcall(lexicon_run, env, units)
 -        return nil, (okr and parts or nil)
-+        if okr and parts then return nil, parts, nil end
-+        local okc, direct_parts, neural_parts = pcall(contextual_and_short_mixed, env, units)
-+        if okc then return nil, direct_parts, neural_parts end
-+        return nil, nil, nil
-     end
+-    end
 -    if words[word] then return word, nil end
 -    if #word < 3 then return nil, nil end
-+    if words[word] then return word, nil, nil end
-+    if #word < 3 then return nil, nil, nil end
-     local jian, odd = 0, 0
-     for _, u in ipairs(units) do
-         if u.kind == "j" then jian = jian + 1
-@@ -537,13 +684,13 @@ local function quanpin_pick(env, word, tree)
-     local foreign = odd >= 2 or (jian + odd >= 4 and (jian + odd) * 2 >= #word)
-     if (prefix or foreign) and ((#word >= 4 and prefix) or line_count(tree) ~= 1)
-         and not is_clean(units[1]) and not typing_chinese(units, 1, #units) then
--        return word, nil
-+        return word, nil, nil
+-    local jian, odd = 0, 0
+-    for _, u in ipairs(units) do
+-        if u.kind == "j" then jian = jian + 1
+-        elseif u.kind ~= "s" then odd = odd + 1 end
++    if not ok or not units or #units == 0 then return nil, nil, nil, nil, nil end
++
++    -- 1. Seed with sticky locked spans from previous keystrokes (when extending sentence).
++    local locked_seed = active_locked_spans(env, word, units)
++
++    -- 2. Collect all high-confidence direct English spans (works even when tail is incomplete!).
++    local ok_ds, direct_spans = pcall(collect_direct_spans, env, units, locked_seed)
++    if not ok_ds or not direct_spans then direct_spans = {} end
++
++    local is_all_clean = all_clean(units, 1, #units)
++    if is_all_clean then
++        -- 整串是英文词、也切得成音节时，看中文是不是一个字一个字凑出来的。
++        if #direct_spans == 0 and words[word] and #units >= 2 and line_count(tree) == #units then
++            return word, nil, nil, nil, nil
++        end
++        if #direct_spans > 0 then
++            local parts, locked = build_multi_span_parts(env, units, direct_spans)
++            -- Also check if there is an additional ambiguous short word for neural reranking.
++            local n_parts, n_locked = propose_neural_mixed(env, units, direct_spans)
++            if parts then return nil, parts, n_parts, locked, n_locked end
++        end
++        local n_parts, n_locked = propose_neural_mixed(env, units, nil)
++        if n_parts then return nil, nil, n_parts, nil, n_locked end
++        return nil, nil, nil, nil, nil
      end
+-    -- 还在打一个英文词。只有一个中文词（zgr 是「中国人」）时，三个字母的不换，免得抢了简拼。
+-    local prefix = prefixes[word] and (odd > 0 or jian >= 2)
+-    local foreign = odd >= 2 or (jian + odd >= 4 and (jian + odd) * 2 >= #word)
+-    if (prefix or foreign) and ((#word >= 4 and prefix) or line_count(tree) ~= 1)
+-        and not is_clean(units[1]) and not typing_chinese(units, 1, #units) then
+-        return word, nil
++
++    -- Non-clean pinyin (contains English-only letters, jianpin, or incomplete tail consonant):
++    if #direct_spans == 0 then
++        if words[word] then return word, nil, nil, nil, nil end
++        if #word < 3 then return nil, nil, nil, nil, nil end
++        local jian, odd = 0, 0
++        for _, u in ipairs(units) do
++            if u.kind == "j" then jian = jian + 1
++            elseif u.kind ~= "s" then odd = odd + 1 end
++        end
++        local prefix = prefixes[word] and (odd > 0 or jian >= 2)
++        local foreign = odd >= 2 or (jian + odd >= 4 and (jian + odd) * 2 >= #word)
++        if (prefix or foreign) and ((#word >= 4 and prefix) or line_count(tree) ~= 1)
++            and not is_clean(units[1]) and not typing_chinese(units, 1, #units) then
++            return word, nil, nil, nil, nil
++        end
+     end
++
      if #word >= 4 then
-         local ok2, parts = pcall(build_mixed, env, word, units)
+-        local ok2, parts = pcall(build_mixed, env, word, units)
 -        if ok2 and parts then return nil, parts end
-+        if ok2 and parts then return nil, parts, nil end
++        local bm_parts, bm_locked = merge_build_mixed_spans(env, word, units, direct_spans)
++        if bm_parts then return nil, bm_parts, nil, bm_locked, nil end
      end
 -    return nil, nil
-+    return nil, nil, nil
++
++    if #direct_spans > 0 then
++        local parts, locked = build_multi_span_parts(env, units, direct_spans)
++        if parts then return nil, parts, nil, locked, nil end
++    end
++    return nil, nil, nil, nil, nil
  end
  
  -- 只有一块、覆盖整串的树：`标记\t起\t止\t键\t文字\t备选...`，格式见 nova_sentences 的树状候选一节。
-@@ -628,6 +775,7 @@ end
+@@ -624,21 +963,26 @@ end
+ local function init(env)
+     load_words()
+     env.translator = Component.Translator(env.engine, "", "script_translator@translator")
++    env.locked_en = nil
+ end
  
  local function func(input, env)
      local ctx = env.engine.context
 +    ctx:set_property("nova_mixed_candidates", "")
      sync_plugin_en_dicts(ctx)
++    sync_neural_locked(env, ctx)
      local seg = not ctx.composition:empty() and ctx.composition:back() or nil
      local word = typed(ctx)
-@@ -654,8 +802,8 @@ local function func(input, env)
+     if not words or not ctx:get_option("english") or not seg or seg._start ~= 0 or seg._end ~= #ctx.input
+         or not seg:has_tag("abc") or seg:has_tag("date") or not word:match("^%l%l+$") then
++        env.locked_en = nil
+         for cand in input:iter() do yield(cand) end
+         return
+     end
+     local is_quanpin = ctx:get_option("quanpin")
+     local known = words[word] == true
+     if not known and not is_quanpin then
++        env.locked_en = nil
+         for cand in input:iter() do yield(cand) end
+         return
+     end
+@@ -649,15 +993,29 @@ local function func(input, env)
+             first = cand
+             local tree = ctx:get_property("nova_tree") or ""
+             if chosen_in(tree) or cand.type == "date" or cand.type == "nova_phrase" then
+-                -- 用户已经在树里选过字，或首选是日期/符号/自定义短语，不插英文抢首位。
++                -- 用户已经在树里选过字，或首选是日期/符号/自定义短语，不插英文抢首位，并释放锁定。
++                env.locked_en = nil
+                 yield(cand)
                  for rest in input:iter() do yield(rest) end
                  return
              end
 -            local pure_en, mixed_parts
 -            if is_quanpin then pure_en, mixed_parts = quanpin_pick(env, word, tree) end
-+            local pure_en, mixed_parts, neural_parts
-+            if is_quanpin then pure_en, mixed_parts, neural_parts = quanpin_pick(env, word, tree) end
++            local pure_en, mixed_parts, neural_parts, direct_locked, neural_locked
++            if is_quanpin then
++                pure_en, mixed_parts, neural_parts, direct_locked, neural_locked = quanpin_pick(env, word, tree)
++            end
              if mixed_parts then
                  local top, new_tree = build_mixed_tree(env, ctx, code, mixed_parts, tree)
++                if direct_locked and #direct_locked > 0 then
++                    env.locked_en = { raw = word, spans = direct_locked }
++                end
++                if neural_parts then
++                    local mix_top, mix_tree = build_mixed_tree(env, ctx, code, neural_parts, tree)
++                    if mix_top and mix_top ~= "" and mix_top ~= top then
++                        local esc_tree = (mix_tree or ""):gsub("\n", "\29")
++                        local meta = encode_locked_meta(word, neural_locked)
++                        ctx:set_property("nova_mixed_candidates", top .. "\30" .. mix_top .. "\30" .. esc_tree .. "\30" .. meta)
++                    end
++                end
                  ctx:set_property("nova_tree", new_tree)
-@@ -668,6 +816,13 @@ local function func(input, env)
+                 ctx:set_property("nova_tree_input", ctx.input)
+                 yield(Candidate("english", seg._start, seg._end, top, ""))
+@@ -668,7 +1026,16 @@ local function func(input, env)
                  if known and top ~= word then yield(Candidate("english", seg._start, seg._end, word, "")) end
                  return
              end
@@ -475,17 +734,555 @@ index 5f09851..c11bd41 100644
 +                local mix_top, mix_tree = build_mixed_tree(env, ctx, code, neural_parts, tree)
 +                if mix_top and mix_top ~= "" and mix_top ~= cand.text then
 +                    local esc_tree = (mix_tree or ""):gsub("\n", "\29")
-+                    ctx:set_property("nova_mixed_candidates", cand.text .. "\30" .. mix_top .. "\30" .. esc_tree)
++                    local meta = encode_locked_meta(word, neural_locked)
++                    ctx:set_property("nova_mixed_candidates", cand.text .. "\30" .. mix_top .. "\30" .. esc_tree .. "\30" .. meta)
 +                end
 +            end
              if pure_en then
++                env.locked_en = nil
                  local alts = {}
                  if cand.text ~= pure_en then alts[1] = cand.text end
+                 ctx:set_property("nova_tree", english_tree(code, pure_en, alts))
+diff --git a/nova-schema/lua/nova_smart_punct.lua b/nova-schema/lua/nova_smart_punct.lua
+new file mode 100644
+index 0000000..d7bad7c
+--- /dev/null
++++ b/nova-schema/lua/nova_smart_punct.lua
+@@ -0,0 +1,67 @@
++-- nova_smart_punct -- 数字后自动半角小数点 / 冒号（免按 Shift 切标点）。
++--
++-- 中文标点模式下，刚按过数字键 0-9（含小键盘数字）后的 3 秒内，
++-- 直接按 `.` 或 `:` 时自动上屏半角 `.` / `:`（如 3.14、10:30、1.0.8、192.168.1.1），
++-- 其余任何中文语境（你好。注意：）完全保持中文全角标点，零误伤。
++
++local K_ACCEPTED = 1
++local K_NOOP = 2
++
++local WINDOW_SEC = 3
++
++local function is_digit_key(code)
++    return (code >= 0x30 and code <= 0x39) or (code >= 0xffb0 and code <= 0xffb9)
++end
++
++local function is_modifier_only(code)
++    return code == 0xffe1 or code == 0xffe2  -- Shift_L / Shift_R
++        or code == 0xffe3 or code == 0xffe4  -- Control_L / Control_R
++        or code == 0xffe9 or code == 0xffea  -- Alt_L / Alt_R
++        or code == 0xffeb or code == 0xffec  -- Super_L / Super_R
++        or code == 0xffe5                    -- Caps_Lock
++end
++
++local function init(env)
++    env.after_digit = false
++    env.last_digit_time = 0
++end
++
++local function func(key, env)
++    if key:release() then return K_NOOP end
++    local code = key.keycode
++    if is_modifier_only(code) then return K_NOOP end
++
++    if key:ctrl() or key:alt() or key:super() then
++        env.after_digit = false
++        return K_NOOP
++    end
++
++    local ctx = env.engine.context
++    if not ctx or ctx:is_composing() then
++        env.after_digit = false
++        return K_NOOP
++    end
++
++    if is_digit_key(code) then
++        env.after_digit = true
++        env.last_digit_time = os.time()
++        return K_NOOP
++    end
++
++    if env.after_digit and (code == 0x2e or code == 0x3a) then
++        local elapsed = os.time() - (env.last_digit_time or 0)
++        env.after_digit = false
++        if elapsed >= 0 and elapsed <= WINDOW_SEC
++            and not ctx:get_option("ascii_mode")
++            and not ctx:get_option("ascii_punct") then
++            env.engine:commit_text(code == 0x2e and "." or ":")
++            return K_ACCEPTED
++        end
++        return K_NOOP
++    end
++
++    env.after_digit = false
++    return K_NOOP
++end
++
++return { init = init, func = func }
+diff --git a/nova-schema/lua/nova_v_mode.lua b/nova-schema/lua/nova_v_mode.lua
+new file mode 100644
+index 0000000..170ffdd
+--- /dev/null
++++ b/nova-schema/lua/nova_v_mode.lua
+@@ -0,0 +1,430 @@
++-- nova_v_mode -- 全拼 v 模式：日期、罗马数字、中文大小写数字与人民币大写。
++--
++-- 仅在「全拼」且非英文、非形码模式下生效；双拼模式下 v 是声母 zh，本模块直接放行（零冲突）。
++-- 用法：
++--   vrq              -> 今天日期（2026年12月31日 / 2026-12-31 / 二〇二六年十二月三十一日 / 大写 / 星期）
++--   v2026.12.31      -> 指定日期（支持 . / - 分隔）
++--   vlm              -> 罗马数字列表（Ⅰ~Ⅻ、ⅰ~ⅻ，支持数字键 1-9 直接选）
++--   v1234 / v1234.56 -> 中文小写、财务大写、人民币大写、逐字读法、罗马数字（1~3999）
++-- 选词：纯字母命令（vrq / vlm）可用 1-9 / 空格 / 回车选词；
++--       数字命令（v123 / v2026.12.31）继续按数字追加输入，用 空格 / 回车 / ↑↓ / Tab 选词。
++
++local M = {}
++
++local K_ACCEPTED = 1
++local K_NOOP = 2
++
++local KEY_SPACE = 0x20
++local KEY_BACKSPACE = 0xff08
++local KEY_TAB = 0xff09
++local KEY_RETURN = 0xff0d
++local KEY_ESCAPE = 0xff1b
++local KEY_ISO_LEFT_TAB = 0xfe20
++local KEY_KP_ENTER = 0xff8d
++
++local CN_LOWER = { [0] = "零", "一", "二", "三", "四", "五", "六", "七", "八", "九" }
++local CN_DATE_DIG = { [0] = "〇", "一", "二", "三", "四", "五", "六", "七", "八", "九" }
++local CN_UPPER = { [0] = "零", "壹", "贰", "叁", "肆", "伍", "陆", "柒", "捌", "玖" }
++local WEEKDAYS = { "日", "一", "二", "三", "四", "五", "六" }
++
++local ROMAN_UNI_UP = { "Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "Ⅶ", "Ⅷ", "Ⅸ", "Ⅹ", "Ⅺ", "Ⅻ" }
++local ROMAN_UNI_LO = { "ⅰ", "ⅱ", "ⅲ", "ⅳ", "ⅴ", "ⅵ", "ⅶ", "ⅷ", "ⅸ", "ⅹ", "ⅺ", "ⅻ" }
++
++local ROMAN_TABLE = {
++    { 1000, "M" }, { 900, "CM" }, { 500, "D" }, { 400, "CD" },
++    { 100, "C" },  { 90, "XC" },  { 50, "L" },  { 40, "XL" },
++    { 10, "X" },   { 9, "IX" },   { 5, "V" },   { 4, "IV" },
++    { 1, "I" },
++}
++
++local function is_quanpin_ready(ctx)
++    if not ctx then return false end
++    if not ctx:get_option("quanpin") then return false end
++    if ctx:get_option("ascii_mode") then return false end
++    if (ctx:get_property("nova_layout_type") or "") == "table" then return false end
++    return true
++end
++
++local function is_v_active(ctx)
++    return is_quanpin_ready(ctx)
++        and (ctx:get_property("nova_v_mode") or "") == "1"
++        and ctx.input:sub(1, 1) == "v"
++end
++
++local function clear_v_mode(ctx)
++    if ctx and (ctx:get_property("nova_v_mode") or "") ~= "" then
++        ctx:set_property("nova_v_mode", "")
++    end
++end
++
++local function to_roman_ascii(n)
++    if not n or n < 1 or n > 3999 then return nil end
++    local out = {}
++    for _, pair in ipairs(ROMAN_TABLE) do
++        while n >= pair[1] do
++            out[#out + 1] = pair[2]
++            n = n - pair[1]
++        end
++    end
++    return table.concat(out)
++end
++
++local function digit_by_digit(s, tbl)
++    return (s:gsub("%d", function(d) return tbl[tonumber(d)] or d end))
++end
++
++local function cn_1_99(n, upper)
++    local dig = upper and CN_UPPER or CN_LOWER
++    local ten = upper and "拾" or "十"
++    if n < 10 then return dig[n] end
++    local t, o = math.floor(n / 10), n % 10
++    local prefix = (t == 1 and not upper) and "" or dig[t]
++    return prefix .. ten .. (o > 0 and dig[o] or "")
++end
++
++-- 0..9999 转中文四位节
++local function section_to_cn(sec, upper, leading_zero_needed)
++    local dig = upper and CN_UPPER or CN_LOWER
++    local units = upper and { "", "拾", "佰", "仟" } or { "", "十", "百", "千" }
++    local out = {}
++    local zero_pending = false
++    local started = false
++    local d3 = math.floor(sec / 1000) % 10
++    local d2 = math.floor(sec / 100) % 10
++    local d1 = math.floor(sec / 10) % 10
++    local d0 = sec % 10
++    local ds = { d3, d2, d1, d0 }
++    for idx = 1, 4 do
++        local d = ds[idx]
++        local pos = 5 - idx
++        if d == 0 then
++            if started then zero_pending = true end
++        else
++            if (not started and leading_zero_needed and idx > 1) or zero_pending then
++                out[#out + 1] = dig[0]
++            end
++            zero_pending = false
++            started = true
++            -- 小写且无前导节时，10..19 写成「十」「十一」而非「一十」
++            if not upper and not leading_zero_needed and pos == 2 and d == 1 and d3 == 0 and d2 == 0 then
++                out[#out + 1] = units[pos]
++            else
++                out[#out + 1] = dig[d] .. units[pos]
++            end
++        end
++    end
++    return table.concat(out)
++end
++
++-- 任意非负整数字符串（最多 16 位）转中文小写/大写
++local function int_str_to_cn(int_str, upper)
++    local dig = upper and CN_UPPER or CN_LOWER
++    local s = int_str:gsub("^0+", "")
++    if s == "" then return dig[0] end
++    if #s > 16 then return nil end
++    local big_units = { "", "万", "亿", "万亿" }
++    local groups = {}
++    local i = #s
++    while i > 0 do
++        local start_i = math.max(1, i - 3)
++        groups[#groups + 1] = tonumber(s:sub(start_i, i)) or 0
++        i = start_i - 1
++    end
++    local out = {}
++    local has_prev = false
++    local need_zero = false
++    for g = #groups, 1, -1 do
++        local sec = groups[g]
++        if sec == 0 then
++            if has_prev then need_zero = true end
++        else
++            if need_zero then
++                out[#out + 1] = dig[0]
++                need_zero = false
++            end
++            out[#out + 1] = section_to_cn(sec, upper, has_prev) .. big_units[g]
++            has_prev = true
++        end
++    end
++    return table.concat(out)
++end
++
++local function number_to_cn(int_str, frac_str, upper)
++    local head = int_str_to_cn(int_str, upper)
++    if not head then return nil end
++    if not frac_str or frac_str == "" then return head end
++    local dig = upper and CN_UPPER or CN_LOWER
++    return head .. "点" .. digit_by_digit(frac_str, dig)
++end
++
++local function number_to_rmb(int_str, frac_str)
++    local clean_int = int_str:gsub("^0+", "")
++    local int_zero = (clean_int == "")
++    local head = int_zero and "" or int_str_to_cn(clean_int, true)
++    if not int_zero and not head then return nil end
++    local jiao, fen = 0, 0
++    if frac_str and frac_str ~= "" then
++        jiao = tonumber(frac_str:sub(1, 1)) or 0
++        fen = tonumber(frac_str:sub(2, 2)) or 0
++    end
++    if int_zero and jiao == 0 and fen == 0 then
++        return "零元整"
++    end
++    local out = {}
++    if not int_zero then
++        out[#out + 1] = head .. "元"
++    end
++    if jiao == 0 and fen == 0 then
++        out[#out + 1] = "整"
++    else
++        if jiao > 0 then
++            out[#out + 1] = CN_UPPER[jiao] .. "角"
++        elseif not int_zero and fen > 0 then
++            out[#out + 1] = "零"
++        end
++        if fen > 0 then
++            out[#out + 1] = CN_UPPER[fen] .. "分"
++        end
++    end
++    return table.concat(out)
++end
++
++local function emit_date_candidates(y, m, d, seg, seen, with_weekday)
++    local function add(text, comment)
++        if text and text ~= "" and not seen[text] then
++            seen[text] = true
++            local c = Candidate("nova_phrase", seg.start, seg._end, text, comment or "")
++            c.quality = 1000
++            yield(c)
++        end
++    end
++    local y_str = string.format("%04d", y)
++    add(string.format("%d年%d月%d日", y, m, d), "日期")
++    add(string.format("%04d-%02d-%02d", y, m, d), "ISO")
++    add(digit_by_digit(y_str, CN_DATE_DIG) .. "年" .. cn_1_99(m, false) .. "月" .. cn_1_99(d, false) .. "日", "中文")
++    add(string.format("%04d/%02d/%02d", y, m, d), "斜杠")
++    add(digit_by_digit(y_str, CN_UPPER) .. "年" .. cn_1_99(m, true) .. "月" .. cn_1_99(d, true) .. "日", "大写")
++    if with_weekday then
++        add(string.format("%d年%d月%d日 星期%s", y, m, d, with_weekday), "星期")
++    end
++end
++
++-- Processor：在全拼空输入时拦截 v 进入 v 模式，并在 v 模式下接管按键。
++M.processor = {
++    func = function(key, env)
++        if key:release() or key:alt() or key:super() or key:ctrl() then return K_NOOP end
++        local ctx = env.engine.context
++        if not is_quanpin_ready(ctx) then
++            clear_v_mode(ctx)
++            return K_NOOP
++        end
++
++        local code = key.keycode
++        if ctx.input == "" then
++            clear_v_mode(ctx)
++            -- 仅小写 v（不带 Shift）触发 v 模式
++            if code == 0x76 and not key:shift() then
++                ctx:set_property("nova_v_mode", "1")
++                ctx:set_property("nova_qp_raw", "")
++                ctx:set_property("nova_qp_map", "")
++                ctx:set_property("nova_tree", "")
++                ctx:set_property("nova_tree_input", "")
++                ctx:set_property("nova_cursor", "")
++                ctx.input = "v"
++                return K_ACCEPTED
++            end
++            return K_NOOP
++        end
++
++        if not is_v_active(ctx) then
++            if (ctx:get_property("nova_v_mode") or "") ~= "" then
++                clear_v_mode(ctx)
++            end
++            return K_NOOP
++        end
++
++        if code == KEY_BACKSPACE then
++            if #ctx.input <= 1 then
++                clear_v_mode(ctx)
++                ctx:clear()
++            else
++                ctx.input = ctx.input:sub(1, -2)
++            end
++            return K_ACCEPTED
++        end
++
++        if code == KEY_ESCAPE then
++            clear_v_mode(ctx)
++            ctx:clear()
++            return K_ACCEPTED
++        end
++
++        if code == KEY_RETURN or code == KEY_KP_ENTER then
++            local inp = ctx.input
++            clear_v_mode(ctx)
++            if inp == "v" then
++                env.engine:commit_text("v")
++                ctx:clear()
++            else
++                ctx:commit()
++            end
++            return K_ACCEPTED
++        end
++
++        if code == KEY_SPACE then
++            local inp = ctx.input
++            clear_v_mode(ctx)
++            if inp == "v" then
++                env.engine:commit_text("v")
++                ctx:clear()
++            else
++                ctx:commit()
++            end
++            return K_ACCEPTED
++        end
++
++        if code == KEY_TAB or code == KEY_ISO_LEFT_TAB then
++            local seg = ctx.composition:back()
++            if seg and seg.menu then
++                local step = (code == KEY_ISO_LEFT_TAB or key:shift()) and -1 or 1
++                local next_idx = seg.selected_index + step
++                if next_idx >= 0 and seg.menu:prepare(next_idx + 1) > next_idx then
++                    seg.selected_index = next_idx
++                elseif next_idx < 0 then
++                    seg.selected_index = 0
++                end
++            end
++            return K_ACCEPTED
++        end
++
++        if code >= 0x21 and code <= 0x7e then
++            local ch = string.char(code)
++            -- 纯字母子命令（vrq / vlm）下，按 1-9 直接交给 selector 选词
++            if ch:match("^[1-9]$") and ctx.input:match("^v[a-zA-Z]+$") then
++                return K_NOOP
++            end
++            -- 翻页键 - / =：在已有非空内容且不是日期分隔符时可翻页
++            if ch == "=" then return K_NOOP end
++            if ch == "-" and ctx.input:match("^v[a-zA-Z]+$") then return K_NOOP end
++            -- 允许字母、数字与日期/小数分隔符
++            if ch:match("^[0-9a-zA-Z.%-/]$") then
++                ctx.input = ctx.input .. ch
++                return K_ACCEPTED
++            end
++        end
++
++        return K_NOOP
++    end,
++}
++
++-- Segmentor：只在全拼 v 模式下把整段标为 v_mode，绝不拦截双拼 v=zh。
++M.segmentor = {
++    func = function(segmentation, env)
++        local ctx = env.engine.context
++        if segmentation:get_current_start_position() ~= 0 or not is_v_active(ctx) then
++            return true
++        end
++        local s = Segment(0, #segmentation.input)
++        s.tags = Set { "v_mode" }
++        segmentation:add_segment(s)
++        return false
++    end,
++}
++
++-- Translator：生成日期、罗马数字、中文大小写数字与人民币大写候选。
++M.translator = {
++    func = function(input, seg, env)
++        if not seg:has_tag("v_mode") then return end
++        local ctx = env.engine.context
++        if ctx then
++            ctx:set_property("nova_tree", "")
++            ctx:set_property("nova_tree_input", "")
++        end
++        local body = input:sub(2)
++        local seen = {}
++        local function add(text, comment)
++            if text and text ~= "" and not seen[text] then
++                seen[text] = true
++                local c = Candidate("nova_phrase", seg.start, seg._end, text, comment or "")
++                c.quality = 1000
++                yield(c)
++            end
++        end
++
++        -- 1. 刚输入 v：给出今日日期 + 用法提示
++        if body == "" then
++            local t = os.date("*t")
++            add(string.format("%d年%d月%d日", t.year, t.month, t.day), "v模式: vrq日期 / vlm罗马 / v数字")
++            add("v", "直接上屏v")
++            return
++        end
++
++        local lower = body:lower()
++
++        -- 2. vr / vrq：今天日期
++        if lower == "rq" or lower == "r" or lower == "date" then
++            local t = os.date("*t")
++            emit_date_candidates(t.year, t.month, t.day, seg, seen, WEEKDAYS[t.wday])
++            return
++        end
++
++        -- 3. vl / vlm：罗马数字 Ⅰ~Ⅻ 与 ⅰ~ⅻ
++        if lower == "lm" or lower == "l" or lower == "roman" then
++            for i = 1, 12 do add(ROMAN_UNI_UP[i], tostring(i)) end
++            for i = 1, 12 do add(ROMAN_UNI_LO[i], tostring(i) .. "小写") end
++            return
++        end
++
++        -- 4. 指定日期：v2026.12.31 / v2026-12-31 / v2026/12/31
++        local dy, dm, dd = body:match("^(%d%d%d%d)[.%-/](%d%d?)[.%-/](%d%d?)$")
++        if dy then
++            local y, m, d = tonumber(dy), tonumber(dm), tonumber(dd)
++            if y and m and d and m >= 1 and m <= 12 and d >= 1 and d <= 31 then
++                emit_date_candidates(y, m, d, seg, seen, nil)
++                return
++            end
++        end
++
++        -- 5. 数字 / 小数：v1234 / v1234.56 / v8 / v2026
++        local int_str, frac_str = body:match("^(%d+)%.(%d+)$")
++        if not int_str then
++            int_str = body:match("^(%d+)$")
++        end
++        if int_str then
++            -- 5a. 若为 YYYY.M 且 1<=M<=12，优先同时提供「年月」日期候选
++            if frac_str and #int_str == 4 then
++                local y, m = tonumber(int_str), tonumber(frac_str)
++                if y and y >= 1900 and y <= 2199 and m and m >= 1 and m <= 12 then
++                    add(string.format("%d年%d月", y, m), "年月")
++                    add(digit_by_digit(int_str, CN_DATE_DIG) .. "年" .. cn_1_99(m, false) .. "月", "中文年月")
++                end
++            end
++
++            -- 5b. 整数 1..3999 提供罗马数字
++            if not frac_str then
++                local n = tonumber(int_str)
++                if n and n >= 1 and n <= 12 then
++                    add(ROMAN_UNI_UP[n], "罗马数字")
++                    add(to_roman_ascii(n), "ASCII罗马")
++                    add(ROMAN_UNI_LO[n], "小写罗马")
++                elseif n and n >= 13 and n <= 3999 then
++                    add(to_roman_ascii(n), "罗马数字")
++                end
++            end
++
++            -- 5c. 中文小写、财务大写、人民币大写、逐字
++            add(number_to_cn(int_str, frac_str, false), "小写")
++            add(number_to_cn(int_str, frac_str, true), "大写")
++            add(number_to_rmb(int_str, frac_str), "人民币")
++            if not frac_str and #int_str >= 2 then
++                add(digit_by_digit(int_str, CN_DATE_DIG), "逐字")
++            end
++            return
++        end
++
++        -- 6. 兜底：原样输出输入文本（避免空候选卡住）
++        add(input, "v模式")
++    end,
++}
++
++return M
 diff --git a/nova-schema/nova.schema.yaml b/nova-schema/nova.schema.yaml
-index 8d93245..61ab0cc 100644
+index 8d93245..735d673 100644
 --- a/nova-schema/nova.schema.yaml
 +++ b/nova-schema/nova.schema.yaml
-@@ -78,6 +78,8 @@ engine:
+@@ -43,6 +43,10 @@ engine:
+     - lua_processor@*nova_table*keys
+     # 输入中按小键盘的键换成主键盘同一个键，要在 nova_raw_keys 之前（小键盘 . 也要能打网址）。
+     - lua_processor@*nova_keypad
++    # 全拼 v 模式（日期、罗马数字、中文大小写与人民币大写）；双拼模式下 v=zh 自动放行。
++    - lua_processor@*nova_v_mode*processor
++    # 数字后按 . / : 自动输出半角小数点/冒号（免 Shift 切标点，如 3.14、10:30）。
++    - lua_processor@*nova_smart_punct
+     # 全拼、别家双拼打成邮箱、网址，或没有候选时按标点，上屏打的字母而不是内部编码，要在 recognizer 之前。
+     - lua_processor@*nova_raw_keys
+     - recognizer
+@@ -59,12 +63,14 @@ engine:
+   segmentors:
+     - ascii_segmentor
+     - lua_segmentor@*nova_table*seg
++    - lua_segmentor@*nova_v_mode*segmentor
+     - matcher
+     - abc_segmentor
+     - punct_segmentor
+     - fallback_segmentor
+   translators:
+     - punct_translator
++    - lua_translator@*nova_v_mode*translator
+     - lua_translator@*nova_table
+     - script_translator
+     # 自定义短语（用户目录下的 nova_phrases.txt）和符号插件（日期时间 orq、符号 ofh、表情 obq，或 / 引导）。
+@@ -78,6 +84,8 @@ engine:
      - nova_lm_filter
      # 中英混输：中文解得不好时英文当首选，不然排第 2 位。要在 GPT-2 之后，看的是最终的首选。
      - lua_filter@*nova_english

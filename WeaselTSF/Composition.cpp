@@ -5,9 +5,49 @@
 #include "CandidateList.h"
 #include <NovaDiagLog.h>
 #include <imm.h>
+#include <oleacc.h>
 #include <cstdlib>
 
 namespace {
+// Dynamically query MSAA OBJID_CARET screen coordinates via oleacc.dll
+// (no static oleacc.lib link needed). Works in WPF / RichEdit / AutoCAD
+// AcMTextEditor / Chromium / Qt even when GetGUIThreadInfo.hwndCaret is null.
+bool TryGetAccessibleCaretRect(HWND hwnd, RECT* outRc) {
+  if (!hwnd || !outRc)
+    return false;
+  HMODULE hOleAcc = ::GetModuleHandleW(L"oleacc.dll");
+  if (!hOleAcc)
+    hOleAcc = ::LoadLibraryW(L"oleacc.dll");
+  if (!hOleAcc)
+    return false;
+  using AccFromWinFn = HRESULT(WINAPI*)(HWND, DWORD, REFIID, void**);
+  auto pAccFromWin = reinterpret_cast<AccFromWinFn>(
+      ::GetProcAddress(hOleAcc, "AccessibleObjectFromWindow"));
+  if (!pAccFromWin)
+    return false;
+  com_ptr<IAccessible> pAcc;
+  if (FAILED(pAccFromWin(hwnd, OBJID_CARET, __uuidof(IAccessible),
+                         reinterpret_cast<void**>(&pAcc))) ||
+      !pAcc) {
+    return false;
+  }
+  VARIANT varSelf = {};
+  varSelf.vt = VT_I4;
+  varSelf.lVal = CHILDID_SELF;
+  LONG px = 0, py = 0, pw = 0, ph = 0;
+  HRESULT hr = pAcc->accLocation(&px, &py, &pw, &ph, varSelf);
+  if (FAILED(hr))
+    return false;
+  if (px == 0 && py == 0)
+    return false;
+  if (px <= -10000 || py <= -10000 || px >= 30000 || py >= 30000)
+    return false;
+  const LONG h = (ph > 4 && ph < 200) ? ph : 22;
+  const LONG w = (pw > 0 && pw < 100) ? pw : 1;
+  *outRc = RECT{px, py, px + w, py + h};
+  return true;
+}
+
 // Dynamically query IMM32 composition/candidate window coordinates for legacy
 // MFC/IMM32 apps (such as AutoCAD AcMTextEditor, ZWCAD, GstarCAD) without
 // adding a static imm32.lib dependency.
@@ -498,10 +538,14 @@ bool WeaselTSF::_QueryCompositionPositionSync(TfEditCookie ec,
   if (isCad || gameOverlay) {
     RECT appRc = {};
     const char* appSrc = nullptr;
+    HWND parentFocus = focusWnd ? ::GetParent(focusWnd) : NULL;
     if ((focusWnd && TryGetImm32CaretRect(focusWnd, &appRc) &&
          in_window(appRc) && !is_corner_point(appRc)) ||
         (viewWnd && viewWnd != focusWnd &&
          TryGetImm32CaretRect(viewWnd, &appRc) && in_window(appRc) &&
+         !is_corner_point(appRc)) ||
+        (parentFocus && parentFocus != focusWnd && parentFocus != viewWnd &&
+         TryGetImm32CaretRect(parentFocus, &appRc) && in_window(appRc) &&
          !is_corner_point(appRc))) {
       appSrc = isCad ? "cad_imm32" : "game_imm32";
     }
@@ -530,6 +574,15 @@ bool WeaselTSF::_QueryCompositionPositionSync(TfEditCookie ec,
           appRc = r;
           appSrc = isCad ? "cad_caret" : "game_caret";
         }
+      }
+    }
+    if (!appSrc) {
+      if ((focusWnd && TryGetAccessibleCaretRect(focusWnd, &appRc) &&
+           in_window(appRc) && !is_corner_point(appRc)) ||
+          (viewWnd && viewWnd != focusWnd &&
+           TryGetAccessibleCaretRect(viewWnd, &appRc) && in_window(appRc) &&
+           !is_corner_point(appRc))) {
+        appSrc = isCad ? "cad_acc" : "game_acc";
       }
     }
     if (appSrc) {

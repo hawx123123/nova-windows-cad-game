@@ -887,6 +887,7 @@ void RimeWithWeaselHandler::_ReadClientInfo(WeaselSessionId ipc_id,
   const auto& app_rules = _GetAppRules();
   session_status.app_kind = nova::ClassifyAppName(app_name, app_rules);
   bool has_explicit_ascii = false;
+  bool has_explicit_ascii_punct = false;
   if (!app_name.empty()) {
     rime_api->set_property(session_id, "client_app", app_name.c_str());
 
@@ -897,6 +898,8 @@ void RimeWithWeaselHandler::_ReadClientInfo(WeaselSessionId ipc_id,
         DLOG(INFO) << "set app option: " << pair.first << " = " << pair.second;
         if (pair.first == "ascii_mode")
           has_explicit_ascii = true;
+        if (pair.first == "ascii_punct")
+          has_explicit_ascii_punct = true;
         rime_api->set_option(session_id, pair.first.c_str(), Bool(pair.second));
       }
     }
@@ -912,6 +915,13 @@ void RimeWithWeaselHandler::_ReadClientInfo(WeaselSessionId ipc_id,
                app_rules.cad_enabled) {
       rime_api->set_option(session_id, "ascii_mode", False);
     }
+  }
+  if (!has_explicit_ascii_punct &&
+      session_status.app_kind == nova::AppKind::kCad &&
+      app_rules.cad_enabled) {
+    // AutoCAD / ZWCAD / GstarCAD coordinates (@100,200), decimals (3.14),
+    // and ratios (1:100) require half-width ASCII punctuation by default.
+    rime_api->set_option(session_id, "ascii_punct", True);
   }
   // inline preedit
   bool inline_preedit = session_status.style.inline_preedit;
