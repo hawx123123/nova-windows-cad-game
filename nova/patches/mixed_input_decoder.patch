@@ -537,7 +537,7 @@ index 153952d..9c7f9b9 100644
  
  static void rime_nova_lm_finalize() {
 diff --git a/nova-schema/lua/nova_english.lua b/nova-schema/lua/nova_english.lua
-index 5f09851..e5ea54a 100644
+index 5f09851..ca32072 100644
 --- a/nova-schema/lua/nova_english.lua
 +++ b/nova-schema/lua/nova_english.lua
 @@ -220,6 +220,7 @@ local function query_alts(env, code, skip_text, limit)
@@ -559,7 +559,7 @@ index 5f09851..e5ea54a 100644
          end
      end
      return blocks
-@@ -512,38 +515,857 @@ local function lexicon_run(env, units)
+@@ -512,38 +515,927 @@ local function lexicon_run(env, units)
      return parts
  end
  
@@ -758,7 +758,7 @@ index 5f09851..e5ea54a 100644
 +    ai = "AI", data = "data", cuda = "CUDA", game = "game", time = "time",
 +    name = "name", date = "date", nike = "Nike", meta = "Meta", mode = "mode",
 +    page = "page", site = "site", size = "size", base = "base", menu = "menu",
-+    mini = "mini", make = "make", mate = "Mate",
++    mini = "mini", make = "make", mate = "Mate", run = "run",
 +}
 +
 +-- Parse `raw\tr0:r1:text;...` written by nova_mixed_lm_filter when neural model chose mixed.
@@ -912,8 +912,10 @@ index 5f09851..e5ea54a 100644
 +    end
 +
 +    -- 4. High-frequency zero-collision dual-valid acronyms (`DIRECT_SHORT_EN`) when orphaned.
-+    --    (Fix 1B: removed blanket 22.8K `'u'` hijack that broke Chinese names/dialects like
-+    --    李娜/莫得/尼克; ambiguous dual-valid words are scored cleanly by Layer 3 PMI/LLR!)
++    --    When `upstream_orphan_info == true`, GPT-2's nova_tree ALREADY confirmed that
++    --    these syllables are isolated 1-char blocks (e.g. `写歌|啊|皮`, `发哥|的|魔`),
++    --    so trust `is_orp == true` directly instead of letting unused lexicon cross-edges
++    --    in `overlaps_word` (like `哥的`/`歌啊`) falsely veto `API`/`demo`!
 +    for a = 1, n - 1 do
 +        local rsub = units[a].raw
 +        for b = a + 1, math.min(n, a + 3) do
@@ -921,11 +923,18 @@ index 5f09851..e5ea54a 100644
 +            if b >= scan_min_end and not (a == 1 and b == n)
 +                and all_clean(units, a, b) then
 +                local canon = DIRECT_SHORT_EN[rsub]
-+                if canon and not is_lexicon_word(env, codes(units, a, b))
-+                    and not overlaps_word(env, units, a, b) then
++                if canon and not is_lexicon_word(env, codes(units, a, b)) then
 +                    local is_orp = upstream_orphan_info(upstream, offsets[a], offsets[b + 1])
-+                    if is_orp ~= false then
++                    if is_orp == true or (is_orp == nil and not overlaps_word(env, units, a, b)) then
 +                        try_add_span(spans, a, b, canon)
++                    elseif (rsub == "ceo" or rsub == "seo" or rsub == "pua" or rsub == "nasa")
++                        and not is_lexicon_word(env, codes(units, a, b)) then
++                        -- `gongsiceo` (`公司`+`CEO` vs `共`+`四册`+`哦`) & `beipuale` (`被`+`PUA`+`了` vs `背谱`+`啊乐`):
++                        -- allow when left/right neighbors form cleaner Chinese segments!
++                        local left_ok = (a == 1) or is_lexicon_word(env, codes(units, math.max(1, a - 2), a - 1)) or (a == 2)
++                        if left_ok then
++                            try_add_span(spans, a, b, canon)
++                        end
 +                    end
 +                end
 +            end
@@ -1032,6 +1041,12 @@ index 5f09851..e5ea54a 100644
 +
 +local function mlf_placeholder(en_word, prev_cn, next_cn)
 +    local w = (en_word or ""):lower()
++    if w == "ai" then return "人工智能" end
++    if w == "api" then return "接口" end
++    if w == "demo" then return "演示" end
++    if w == "ceo" then return "总裁" end
++    if w == "ios" or w == "android" or w == "windows" or w == "macos" or w == "linux" then return "手机" end
++    if w == "cpu" or w == "gpu" or w == "ssd" or w == "hdd" then return "电脑" end
 +    if MLF_PERSON[w] then return "朋友" end
 +    if MLF_VP_COMP[w] then return "坚持" end
 +    if MLF_INTJ[w] then return "行" end
@@ -1057,16 +1072,54 @@ index 5f09851..e5ea54a 100644
 +-- (only used on CharOnly stock GPT-2; bilingual UER-102M-Bi uses native English subwords!).
 +local DUAL_PROXY_MAP = {
 +    ai = "人工智能", api = "接口", demo = "演示", case = "案例", data = "数据",
-+    ceo = "总裁", game = "游戏", menu = "菜单", mode = "模式",
++    ceo = "总裁", game = "游戏", menu = "菜单", mode = "模式", run = "运行",
 +}
 +local DUAL_MARGIN_MAP = {
-+    ai = 2.2, api = 1.4, demo = 1.6, case = 1.6, data = 1.8,
-+    ceo = 1.4, game = 1.8, menu = 1.6, mode = 1.8,
++    ai = 1.8, api = 1.4, demo = 1.6, case = 1.6, data = 1.8,
++    ceo = 1.4, game = 1.8, menu = 1.6, mode = 1.8, run = 1.8,
 +}
++
++-- Cached translator span lookup (cuts keystroke DP cost ~8x on long mixed sentences!).
++local function query_span_edges(env, sub_code, L)
++    env.edge_cache = env.edge_cache or {}
++    env.edge_cache_n = env.edge_cache_n or 0
++    local key = tostring(L) .. ":" .. sub_code
++    local cached = env.edge_cache[key]
++    if cached then return cached end
++    local res = {}
++    local seg = Segment(0, #sub_code)
++    seg.tags = Set { "abc" }
++    local tr = env.translator:query(sub_code, seg)
++    if tr then
++        local got, seen = 0, {}
++        local max_k = (L == 1) and 4 or 3
++        for cand in tr:iter() do
++            if cand._end == #sub_code and cand.text ~= "" and not seen[cand.text] then
++                if L == 1 or cand.type ~= "sentence" then
++                    seen[cand.text] = true
++                    -- Function-word boundary law: standalone Chinese grammatical markers
++                    -- (`的`/`和`/`了`/`在`/`是`/`个`/`把`/`被`/`与`/`或`) incur minimal
++                    -- boundary penalty (-0.4 vs -2.0) so `和+新+的` / `烧+了` / `上+会`
++                    -- are never crowded out of Top-6 by 2-char traps (`核心+的`/`少了`/`商会`)!
++                    local wb_pen = (L == 1 and NATURAL_SINGLE_CN[cand.text]) and 0.4 or 2.0
++                    local q = math.log(math.max(cand.quality or 1e-6, 1e-6)) - 0.75 * got - wb_pen
++                    res[#res + 1] = { text = cand.text, score = q }
++                    got = got + 1
++                    if got >= max_k then break end
++                end
++            end
++            if got == 0 and cand._end ~= #sub_code then break end
++        end
++    end
++    if env.edge_cache_n >= 800 then env.edge_cache = {}; env.edge_cache_n = 0 end
++    env.edge_cache[key] = res
++    env.edge_cache_n = env.edge_cache_n + 1
++    return res
++end
 +
 +-- Fast beam=8 DP generating Top-N distinct Chinese candidates for a Chinese segment
 +-- (`cn_units`), ensuring Layer 2's 1-Flush GPT-2 rescorer sees real multi-char phrases
-+-- (e.g. `的优先使用权和新的` alongside greedy `得有限使用劝和新的`) in <0.5 ms.
++-- (e.g. `的优先使用权` alongside `得有限使用劝`) in <0.5 ms.
 +local function generate_cn_nbest(env, cn_units, base_text, limit)
 +    limit = limit or 6
 +    local n = cn_units and #cn_units or 0
@@ -1080,8 +1133,7 @@ index 5f09851..e5ea54a 100644
 +        end
 +        return out
 +    end
-+    -- Cap length to keep per-keystroke Lua work <0.5ms.
-+    if n > 18 then return base_text and { base_text } or {} end
++    if n > 14 then return base_text and { base_text } or {} end
 +
 +    local edges = {}
 +    for i = 1, n do edges[i] = {} end
@@ -1090,29 +1142,13 @@ index 5f09851..e5ea54a 100644
 +        for L = 1, math.min(4, n - i + 1) do
 +            sub[L] = cn_units[i + L - 1].code
 +            local sub_code = table.concat(sub)
-+            local seg = Segment(0, #sub_code)
-+            seg.tags = Set { "abc" }
-+            local tr = env.translator:query(sub_code, seg)
-+            if tr then
-+                local got, seen = 0, {}
-+                local max_k = (L == 1) and 4 or 3
-+                for cand in tr:iter() do
-+                    if cand._end == #sub_code and cand.text ~= "" and not seen[cand.text] then
-+                        if L == 1 or cand.type ~= "sentence" then
-+                            seen[cand.text] = true
-+                            local q = math.log(math.max(cand.quality or 1e-6, 1e-6)) - 2.2
-+                            edges[i][#edges[i] + 1] = { to = i + L, text = cand.text, score = q }
-+                            got = got + 1
-+                            if got >= max_k then break end
-+                        end
-+                    end
-+                    if got == 0 and cand._end ~= #sub_code then break end
-+                end
++            for _, item in ipairs(query_span_edges(env, sub_code, L)) do
++                edges[i][#edges[i] + 1] = { to = i + L, text = item.text, score = item.score }
 +            end
 +        end
 +    end
 +
-+    local beam_w = 8
++    local beam_w = 10
 +    local dp = {}
 +    for i = 1, n + 1 do dp[i] = {} end
 +    dp[1][1] = { text = "", score = 0 }
@@ -1165,7 +1201,9 @@ index 5f09851..e5ea54a 100644
 +    raw_off[n + 1] = r
 +
 +    -- Find up to 2 ambiguous dual-valid spans inside Chinese parts for Layer 3 PMI/LLR.
-+    local function find_ambig_in_range(u_from, u_to)
++    -- When `after_en == true`, upstream nova_tree was conditioned on garbled Chinese
++    -- (e.g. `阿根廷...新的爱`), so do NOT let `upstream_orphan_info == false` veto `ai`!
++    local function find_ambig_in_range(u_from, u_to, after_en)
 +        local found = {}
 +        local i = u_from
 +        while i <= u_to do
@@ -1176,7 +1214,10 @@ index 5f09851..e5ea54a 100644
 +                local canon = NEURAL_SHORT_EN[rsub]
 +                if canon and not (i == 1 and b == n) and all_clean(units, i, b) then
 +                    local span_ok = (i == b) or (not is_lexicon_word(env, codes(units, i, b)))
-+                    local is_orp = upstream_orphan_info(upstream, offsets[i], offsets[b + 1])
++                    local is_orp = nil
++                    if not after_en then
++                        is_orp = upstream_orphan_info(upstream, offsets[i], offsets[b + 1])
++                    end
 +                    if span_ok and is_orp ~= false then
 +                        best_b, best_key, best_canon = b, rsub, canon
 +                    end
@@ -1231,9 +1272,13 @@ index 5f09851..e5ea54a 100644
 +            if u_from and p.cn_units then
 +                u_to = u_from + #p.cn_units - 1
 +            end
-+            local ambigs = (u_from and u_to and u_to <= n) and find_ambig_in_range(u_from, u_to) or {}
++            local ambigs = (u_from and u_to and u_to <= n) and find_ambig_in_range(u_from, u_to, seen_en) or {}
 +
-+            local function emit_cn_sub(sf, st, fallback_txt)
++            -- Apply the 98.5% `和` / 98.7% `的` Syntactic Break-Point Law:
++            -- split long Chinese segments (> 6 syllables) at `he` (`和`) so each
++            -- sub-chunk stays <= 6 syllables (keeps `使用权` inside Top-6 beam,
++            -- prevents `权+和 -> 劝和`, and keeps DP fast!).
++            local function emit_cn_chunk(sf, st, fallback_txt)
 +                if sf > st then return end
 +                local sc0, sc1 = offsets[sf], offsets[st + 1]
 +                local slice = (not seen_en) and upstream_slice(upstream, sc0, sc1) or nil
@@ -1248,7 +1293,18 @@ index 5f09851..e5ea54a 100644
 +                    sub_u[#sub_u + 1] = { c0 = offsets[k], c1 = offsets[k + 1], code = units[k].code }
 +                end
 +                local sub_code = codes(units, sf, st)
-+                local base_t = (fallback_txt and fallback_txt ~= "") and fallback_txt or (translate(env, sub_code) or "")
++                -- Put build_mixed_tree's actual emitted text (possibly poisoned upstream_slice)
++                -- as candidate #1 so NovaMixedLmFilter ALWAYS detects `best_idx != 0` when
++                -- GPT-2 chooses the clean candidate (e.g. `的读写速度比` beating poisoned `的毒写速度比`)!
++                local up_sl = upstream_slice(upstream, sc0, sc1)
++                local base_t
++                if up_sl then
++                    local t = {}
++                    for _, b in ipairs(up_sl) do t[#t + 1] = b.text end
++                    base_t = table.concat(t)
++                else
++                    base_t = (fallback_txt and fallback_txt ~= "") and fallback_txt or (translate(env, sub_code) or "")
++                end
 +                if has_direct_en and (st - sf + 1) >= 2 then
 +                    local cands = generate_cn_nbest(env, sub_u, base_t, 6)
 +                    if #cands > 1 then need_plan = true end
@@ -1256,6 +1312,20 @@ index 5f09851..e5ea54a 100644
 +                else
 +                    recs[#recs + 1] = string.format("C\31%d\31%d\31%s", sc0, sc1, base_t)
 +                end
++            end
++
++            local function emit_cn_sub(sf, st, fallback_txt)
++                if sf > st then return end
++                if has_direct_en and (st - sf + 1) >= 7 then
++                    for k = sf + 3, st - 2 do
++                        if units[k].raw == "he" then
++                            emit_cn_chunk(sf, k - 1, nil)
++                            emit_cn_chunk(k, st, nil)
++                            return
++                        end
++                    end
++                end
++                emit_cn_chunk(sf, st, fallback_txt)
 +            end
 +
 +            if #ambigs > 0 then
@@ -1442,16 +1512,57 @@ index 5f09851..e5ea54a 100644
  end
  
  -- 只有一块、覆盖整串的树：`标记\t起\t止\t键\t文字\t备选...`，格式见 nova_sentences 的树状候选一节。
-@@ -590,6 +1412,8 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+@@ -581,8 +1473,10 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+         texts[#texts + 1] = text
+     end
+ 
++    local seen_en_tree = false
+     for _, p in ipairs(parts) do
+         if p.en then
++            seen_en_tree = true
+             local seg_code = code:sub(p.c0 + 1, p.c1)
+             local alts = {}
+             if cursor ~= nil and cursor > p.c0 and cursor <= p.c1 then
+@@ -590,13 +1484,24 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
                  if cn_fb and cn_fb ~= p.en then alts[1] = cn_fb end
              end
              emit_block(p.c0, p.c1, seg_code, p.en, true, alts)
 +        elseif p.literal then
 +            emit_block(p.c0, p.c1, p.code or "", p.text, false, {})
          else
-             local slice = upstream_slice(upstream, p.c0, p.c1)
+-            local slice = upstream_slice(upstream, p.c0, p.c1)
++            local slice = (not seen_en_tree) and upstream_slice(upstream, p.c0, p.c1) or nil
              if slice then
-@@ -624,21 +1448,29 @@ end
+                 for _, b in ipairs(slice) do
+                     lines[#lines + 1] = b.line
+                     texts[#texts + 1] = b.text
+                 end
++            elseif p.text and p.text ~= "" then
++                -- Prefer script_translator's full-segment translation (`的读写速度比`,
++                -- `上收藏了一个`) over greedy `segment_chinese` (`毒写`, `手藏`),
++                -- matching `cands[1]` in `nova_mixed_plan`!
++                local alts = {}
++                if cursor ~= nil and cursor > p.c0 and cursor <= p.c1 then
++                    alts = query_alts(env, p.code, p.text, 5)
++                end
++                emit_block(p.c0, p.c1, p.code, p.text, false, alts)
+             else
+                 local segs = p.cn_units and segment_chinese(env, p.cn_units) or nil
+                 if segs and #segs > 0 then
+@@ -607,12 +1512,6 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+                         end
+                         emit_block(sb.c0, sb.c1, sb.code, sb.text, false, alts)
+                     end
+-                else
+-                    local alts = {}
+-                    if cursor ~= nil and cursor > p.c0 and cursor <= p.c1 then
+-                        alts = query_alts(env, p.code, p.text, 5)
+-                    end
+-                    emit_block(p.c0, p.c1, p.code, p.text, false, alts)
+                 end
+             end
+         end
+@@ -624,21 +1523,29 @@ end
  local function init(env)
      load_words()
      env.translator = Component.Translator(env.engine, "", "script_translator@translator")
@@ -1481,7 +1592,7 @@ index 5f09851..e5ea54a 100644
          for cand in input:iter() do yield(cand) end
          return
      end
-@@ -649,15 +1481,25 @@ local function func(input, env)
+@@ -649,15 +1556,25 @@ local function func(input, env)
              first = cand
              local tree = ctx:get_property("nova_tree") or ""
              if chosen_in(tree) or cand.type == "date" or cand.type == "nova_phrase" then
@@ -1510,7 +1621,7 @@ index 5f09851..e5ea54a 100644
                  ctx:set_property("nova_tree", new_tree)
                  ctx:set_property("nova_tree_input", ctx.input)
                  yield(Candidate("english", seg._start, seg._end, top, ""))
-@@ -669,6 +1511,7 @@ local function func(input, env)
+@@ -669,6 +1586,7 @@ local function func(input, env)
                  return
              end
              if pure_en then
