@@ -1,10 +1,13 @@
-> **Fork 说明（[@hawx123123](https://github.com/hawx123123)）**：本仓库为 `nova-ime/nova-windows` 的 CAD/游戏增强与无空格中英混输联合词格算法改造版（`v1.0.8.1`）。完整技术论文、消融实验与 4 张高清图表见 [**`docs/paper/`**](docs/paper/README.md) | 预印本永久 DOI：[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25835510.svg)](https://doi.org/10.5281/zenodo.25835510)（纯中文零退化 `81.0% / 0 误报`，中英混输 Track D `36.49% → 65.20%`）。
+> **Fork 说明（[@hawx123123](https://github.com/hawx123123)）**：本仓库是基于 [`nova-ime/nova-windows`](https://github.com/nova-ime/nova-windows) 改造的**无空格中英混输联合词格增强 + CAD/游戏适配版**（纯中文 Track A/B 零退化 `81.0% / 0 误报`，中英混输 Track D `36.49% → 65.20%`，纯 CPU 零重训）。
+> - **📥 下载本增强版安装包 / 轻量热更新包**：[**本仓库 Releases（请点这里下载，勿下上游原版）**](https://github.com/hawx123123/nova-windows-cad-game/releases)
+> - **📄 技术论文与 4 张高清消融图**：[**`docs/paper/`**](docs/paper/README.md) | **预印本永久 DOI**：[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25835510.svg)](https://doi.org/10.5281/zenodo.25835510)
 
 <img src="https://raw.githubusercontent.com/nova-ime/nova-macos/nova/resources/brand/xingyu-512.png" width="96" alt="星语">
 
-# Nova 星语输入法（Windows）
+# Nova 星语输入法（Windows · 中英混输联合词格 & CAD/游戏增强版）
 
-[![Release](https://img.shields.io/github/v/release/nova-ime/nova-windows)](https://github.com/nova-ime/nova-windows/releases/latest)
+[![Release](https://img.shields.io/github/v/release/hawx123123/nova-windows-cad-game)](https://github.com/hawx123123/nova-windows-cad-game/releases/latest)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25835510.svg)](https://doi.org/10.5281/zenodo.25835510)
 ![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-lightgrey)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE.txt)
 
@@ -29,11 +32,14 @@
 - [限制](#限制)
 - [致谢](#致谢)
 
-## 安装
+## 安装（增强版下载）
 
 要求 64 位（x64）的 Windows 10 或 11。
 
-1. 到 [Releases](https://github.com/nova-ime/nova-windows/releases/latest) 下载 `Nova-<版本>-installer.exe`，约 150 MB。
+1. 到 [**本增强版仓库 Releases**](https://github.com/hawx123123/nova-windows-cad-game/releases/latest) 下载：
+   - **首次安装**：下载完整安装包 `Nova-<版本>-installer.exe`（约 158 MB）；
+   - **已装 Nova 用户覆盖升级**：下载轻量热更新包 `Nova-HotPatch-<版本>.zip`（约 4.8 MB），解压后右键以管理员身份运行 `一键覆盖更新.bat` 即可获得最新的 `65.2%` 联合词格混输算法与 CAD/游戏修复。
+   - *（如需原版无改动的上游 Nova，请前往 [`nova-ime/nova-windows`](https://github.com/nova-ime/nova-windows/releases/latest)）*
 2. 双击运行。安装包没有代码签名，Windows 会弹出 SmartScreen 警告：点「更多信息」，再点「仍要运行」。
 3. 按安装向导走，其中一页让你选打法：
    - 自然码双拼
