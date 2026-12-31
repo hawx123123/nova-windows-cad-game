@@ -1,0 +1,496 @@
+diff --git a/nova-lm/mixed_tokenizer.h b/nova-lm/mixed_tokenizer.h
+index 9b872df..a015a9e 100644
+--- a/nova-lm/mixed_tokenizer.h
++++ b/nova-lm/mixed_tokenizer.h
+@@ -114,6 +114,15 @@ class MixedTokenizer {
+       initialize_general(merges);
+     } else {
+       initialize(merges);
++      if (kind_ == TokenizerKind::CharOnly && model == "bert") {
++        bool has_wp_sub = false, has_ascii_word = false;
++        for (const auto &t : tokens_) {
++          if (t.size() > 2 && t[0] == '#' && t[1] == '#') has_wp_sub = true;
++          else if (t.size() >= 2 && ascii_run(t)) has_ascii_word = true;
++          if (has_wp_sub && has_ascii_word) break;
++        }
++        wordpiece_ = has_wp_sub && has_ascii_word;
++      }
+     }
+     types_ = std::move(types);
+     auto special = [&](const char *key, int fallback) {
+@@ -142,6 +151,10 @@ class MixedTokenizer {
+   int bos_token_id() const { return bos_; }
+   // True only for the Nova mixed ASCII-identifier BPE kind (the filter's "mixed" flag).
+   bool has_bpe() const { return kind_ == TokenizerKind::MixedAsciiBpe && !ranks_.empty(); }
++  bool has_wordpiece() const { return wordpiece_; }
++  bool has_english_subwords() const {
++    return wordpiece_ || kind_ != TokenizerKind::CharOnly;
++  }
+   TokenizerKind kind() const { return kind_; }
+   bool is_general_bpe() const {
+     return kind_ == TokenizerKind::ByteLevelBpe || kind_ == TokenizerKind::SentencePiece;
+@@ -170,7 +183,11 @@ class MixedTokenizer {
+       if (ascii(chars[i])) {
+         size_t end = i + 1;
+         while (end < chars.size() && ascii(chars[end])) ++end;
+-        bpe(chars, i, end, result);
++        if (wordpiece_) {
++          encode_wordpiece_run(chars, i, end, result);
++        } else {
++          bpe(chars, i, end, result);
++        }
+         i = end;
+       } else {
+         std::string c = chars[i++];
+@@ -250,11 +267,52 @@ class MixedTokenizer {
+     }
+     for (size_t i = 0; i < n; ++i) if (alive[i]) out.push_back(lookup(symbols[i]));
+   }
++  void encode_wordpiece_run(const std::vector<std::string> &chars, size_t start, size_t end,
++                            std::vector<int> &out) const {
++    // Lowercase ASCII run (matches UER / BERT WordPiece bilingual training).
++    std::string word;
++    word.reserve(end - start);
++    for (size_t i = start; i < end; ++i) {
++      char c = chars[i][0];
++      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
++      word.push_back(c);
++    }
++    int full_id = token_id(word);
++    if (full_id >= 0) {
++      out.push_back(full_id);
++      return;
++    }
++    size_t pos = 0;
++    const size_t n = word.size();
++    while (pos < n) {
++      int best_id = -1;
++      size_t best_end = pos;
++      for (size_t j = n; j > pos; --j) {
++        std::string piece = (pos == 0) ? word.substr(pos, j - pos)
++                                       : ("##" + word.substr(pos, j - pos));
++        int id = token_id(piece);
++        if (id >= 0) {
++          best_id = id;
++          best_end = j;
++          break;
++        }
++      }
++      if (best_id < 0) {
++        // Fallback to single character token or [UNK]
++        best_id = lookup(word.substr(pos, 1));
++        best_end = pos + 1;
++      }
++      out.push_back(best_id);
++      pos = best_end;
++    }
++  }
++
+   std::vector<std::string> tokens_;
+   std::map<std::string, int> ids_;
+   std::map<std::pair<std::string, std::string>, size_t> ranks_;
+   int unknown_ = -1, bos_ = -1, eos_ = -1;
+   TokenizerKind kind_ = TokenizerKind::CharOnly;
++  bool wordpiece_ = false;
+   std::string pre_;
+   bool add_space_prefix_ = true;
+   std::vector<float> scores_;
+diff --git a/nova-lm/nova_lm.cc b/nova-lm/nova_lm.cc
+index 153952d..a8bc2ad 100644
+--- a/nova-lm/nova_lm.cc
++++ b/nova-lm/nova_lm.cc
+@@ -5662,10 +5662,152 @@ class NovaLmFilter : public rime::Filter {
+   size_t last_out_blocks_ = 0;
+ };
+ 
++// NovaMixedLmFilter: lightweight single-brain bilingual reranker that runs
++// right after lua_filter@*nova_english. Shares the exact same already-loaded
++// g_model (zero extra RAM, zero dual-model conflict) and scores candidate
++// Chinese vs mixed Chinese+English sentences transiently on top of TreeLM
++// (truncated back immediately so NovaLmFilter's live prefix tree is untouched).
++class NovaMixedLmFilter : public rime::Filter {
++ public:
++  explicit NovaMixedLmFilter(const rime::Ticket &ticket) : Filter(ticket) {}
++
++  rime::an<rime::Translation> Apply(rime::an<rime::Translation> translation,
++                                    rime::CandidateList *) override {
++    if (!engine_ || !translation || translation->exhausted()) return translation;
++    auto *ctx = engine_->context();
++    if (!ctx) return translation;
++    const string prop = ctx->get_property("nova_mixed_candidates");
++    if (prop.empty()) return translation;
++    ctx->set_property("nova_mixed_candidates", "");
++
++    // Format: `<zh_text>\x1e<mix_text>\x1e<mix_tree_escaped>`
++    const size_t p1 = prop.find('\x1e');
++    const size_t p2 = p1 == string::npos ? string::npos : prop.find('\x1e', p1 + 1);
++    if (p1 == string::npos || p2 == string::npos) return translation;
++    const string zh_text = prop.substr(0, p1);
++    const string mix_text = prop.substr(p1 + 1, p2 - p1 - 1);
++    string mix_tree = prop.substr(p2 + 1);
++    if (zh_text.empty() || mix_text.empty() || zh_text == mix_text) return translation;
++
++    // Unescape \n inside mix_tree (Lua escapes newline as \x1d).
++    for (char &ch : mix_tree) {
++      if (ch == '\x1d') ch = '\n';
++    }
++
++    // Score both sentences with the already-loaded single-brain model when it
++    // has English subwords (e.g. UER-102M-Bi WordPiece, Supernova MixedAsciiBpe,
++    // ByteLevelBpe). On pure-Chinese CharOnly models, skip neural rescoring.
++    bool pick_mix = false;
++    {
++      std::lock_guard<std::mutex> lock(g_mutex);
++      auto m = g_model;
++      if (!m || !m->tok.has_english_subwords() || m->lm.is_hybrid())
++        return translation;
++
++      const int root_tok = m->tok.root_token_id();
++      if (root_tok < 0) return translation;
++
++      vector<int> ctx_toks;
++      const string surr = ctx->get_property("nova_lm_surrounding");
++      if (!surr.empty()) {
++        auto enc = m->tok.encode(surr);
++        if (enc.size() > 24) enc.erase(enc.begin(), enc.end() - 24);
++        ctx_toks = std::move(enc);
++      }
++
++      const auto zh_toks = m->tok.encode(zh_text);
++      const auto mix_toks = m->tok.encode(mix_text);
++      if (zh_toks.empty() || mix_toks.empty()) return translation;
++
++      const int saved_size = m->lm.size();
++      const int need = 1 + (int)ctx_toks.size() + (int)zh_toks.size() + (int)mix_toks.size() + 4;
++      if (saved_size + need >= m->lm.cap()) return translation;
++
++      try {
++        int cur = m->lm.add(-1, root_tok);
++        if (cur < 0) {
++          m->lm.truncate(saved_size);
++          return translation;
++        }
++        for (int t : ctx_toks) {
++          cur = m->lm.add(cur, t);
++          if (cur < 0) {
++            m->lm.truncate(saved_size);
++            return translation;
++          }
++        }
++        const int base = cur;
++
++        auto build_chain = [&](const vector<int> &toks, vector<int> &parents) -> bool {
++          int p = base;
++          parents.reserve(toks.size());
++          for (size_t i = 0; i < toks.size(); ++i) {
++            parents.push_back(p);
++            if (i + 1 < toks.size()) {
++              p = m->lm.add(p, toks[i]);
++              if (p < 0) return false;
++            }
++          }
++          return true;
++        };
++
++        vector<int> zh_parents, mix_parents;
++        if (!build_chain(zh_toks, zh_parents) || !build_chain(mix_toks, mix_parents)) {
++          m->lm.truncate(saved_size);
++          return translation;
++        }
++        m->lm.flush();
++
++        auto sum_logp = [&](const vector<int> &parents, const vector<int> &toks) {
++          float s = 0.f;
++          for (size_t i = 0; i < toks.size(); ++i) {
++            s += m->lm.logp(parents[i], toks[i]);
++          }
++          return s;
++        };
++
++        const float zh_score = sum_logp(zh_parents, zh_toks);
++        const float mix_score = sum_logp(mix_parents, mix_toks);
++        m->lm.truncate(saved_size);
++
++        // Mild conservatism margin preventing shorter English subwords from
++        // overriding natural everyday Chinese phrases (calibrated from v0.13.1).
++        const int tok_diff = (std::max)(0, static_cast<int>(zh_toks.size()) -
++                                               static_cast<int>(mix_toks.size()));
++        const float margin = 0.6f + 1.2f * static_cast<float>(tok_diff);
++        pick_mix = (mix_score > zh_score + margin);
++      } catch (...) {
++        if (m->lm.size() > saved_size) m->lm.truncate(saved_size);
++        return translation;
++      }
++    }
++
++    if (!pick_mix) return translation;
++
++    auto first = translation->Peek();
++    if (!first) return translation;
++    auto out = rime::New<rime::FifoTranslation>();
++    out->Append(rime::New<rime::SimpleCandidate>(
++        "english", first->start(), first->end(), mix_text, ""));
++    while (!translation->exhausted()) {
++      auto c = translation->Peek();
++      translation->Next();
++      if (c && c->text() != mix_text) out->Append(c);
++    }
++    if (!mix_tree.empty()) {
++      ctx->set_property("nova_tree", mix_tree);
++      ctx->set_property("nova_tree_input", ctx->input());
++    }
++    return out;
++  }
++};
++
+ }  // namespace nova_lm
+ 
+ static void rime_nova_lm_initialize() {
+   rime::Registry::instance().Register("nova_lm_filter", new rime::Component<nova_lm::NovaLmFilter>);
++  rime::Registry::instance().Register("nova_mixed_lm_filter",
++                                      new rime::Component<nova_lm::NovaMixedLmFilter>);
+ }
+ 
+ static void rime_nova_lm_finalize() {
+diff --git a/nova-schema/lua/nova_english.lua b/nova-schema/lua/nova_english.lua
+index 5f09851..c11bd41 100644
+--- a/nova-schema/lua/nova_english.lua
++++ b/nova-schema/lua/nova_english.lua
+@@ -512,21 +512,168 @@ local function lexicon_run(env, units)
+     return parts
+ end
+ 
+--- 全拼的首选该不该换成英文：返回 (纯英文字符串, nil) 或 (nil, 中英混输分段列表)。
++-- Build parts array replacing units[a..b] with an English/letter span `en_text`.
++local function build_span_parts(env, units, a, b, en_text)
++    local offsets, c = {}, 0
++    for i, u in ipairs(units) do
++        offsets[i] = c
++        c = c + #u.code
++    end
++    offsets[#units + 1] = c
++    local parts = {}
++    if a > 1 then
++        local cn_units, sub = {}, {}
++        for i = 1, a - 1 do
++            cn_units[#cn_units + 1] = { c0 = offsets[i], c1 = offsets[i + 1], code = units[i].code }
++            sub[#sub + 1] = units[i].code
++        end
++        local sub_code = table.concat(sub)
++        local t = translate(env, sub_code)
++        if not t then return nil end
++        parts[#parts + 1] = { c0 = offsets[1], c1 = offsets[a], code = sub_code, cn_units = cn_units, text = t }
++    end
++    parts[#parts + 1] = { en = en_text, c0 = offsets[a], c1 = offsets[b + 1] }
++    if b < #units then
++        local cn_units, sub = {}, {}
++        for i = b + 1, #units do
++            cn_units[#cn_units + 1] = { c0 = offsets[i], c1 = offsets[i + 1], code = units[i].code }
++            sub[#sub + 1] = units[i].code
++        end
++        local sub_code = table.concat(sub)
++        local t = translate(env, sub_code)
++        if not t then return nil end
++        parts[#parts + 1] = { c0 = offsets[b + 1], c1 = offsets[#units + 1], code = sub_code, cn_units = cn_units, text = t }
++    end
++    return parts
++end
++
++-- High-confidence contextual single-letter & AI compounds inside clean pinyin
++-- (works on both Nova stock model and bilingual single-brain models).
++local AI_RIGHT_WORDS = {
++    duanju = true, shipin = true, gongju = true, moxing = true, shurufa = true,
++    huihua = true, biancheng = true, zhushou = true, kefu = true, xiezuo = true,
++    fanyi = true, suanfa = true, sheji = true, jianji = true, shengcheng = true,
++    ruanjian = true, yingyong = true, chanpin = true, jishu = true, shidai = true,
++}
++
++-- Direct short tech words (3-4 letters) that are clean pinyin but almost never
++-- form a real Chinese lexicon word when not overlapping one.
++local DIRECT_SHORT_EN = {
++    api = "API", demo = "demo", cuda = "CUDA",
++}
++
++-- Ambiguous short English words (2-4 letters) inside clean pinyin: proposed to
++-- nova_mixed_lm_filter so a bilingual single-brain model (e.g. UER-102M-Bi)
++-- decides using whole-sentence context without hurting everyday Chinese.
++local NEURAL_SHORT_EN = {
++    ai = "AI", data = "data", case = "case", game = "game", time = "time",
++    name = "name", date = "date", nike = "Nike", meta = "Meta", mode = "mode",
++    page = "page", site = "site", size = "size", base = "base", menu = "menu",
++    mini = "mini", make = "make",
++}
++
++-- Contextual single-letter patterns (work whether the letter tokenized as a
++-- clean syllable like a/e/o or as a jianpin/initial like b/c/d/f/g/h/t/x).
++local function contextual_single_letter(env, units)
++    local n = #units
++    -- 1. Subway exit: 地铁[a-h]口 / 地铁[a-h]出口 (e.g. woyaoquditieekou -> 我要去地铁E口)
++    for i = 1, n - 3 do
++        if units[i].raw == "di" and units[i + 1].raw == "tie" then
++            local exit_ch = units[i + 2].raw
++            if #exit_ch == 1 and exit_ch >= "a" and exit_ch <= "h" then
++                local next1 = units[i + 3].raw
++                local is_kou = (next1 == "kou")
++                local is_chukou = (next1 == "chu" and i + 4 <= n and units[i + 4].raw == "kou")
++                if is_kou or is_chukou then
++                    return build_span_parts(env, units, i + 2, i + 2, exit_ch:upper())
++                end
++            end
++        end
++    end
++
++    -- 2. Classic single-letter compounds: B站 / X光 / T恤
++    for i = 1, n - 1 do
++        local a, b = units[i].raw, units[i + 1].raw
++        if a == "b" and b == "zhan" then
++            return build_span_parts(env, units, i, i, "B")
++        elseif a == "x" and b == "guang" then
++            return build_span_parts(env, units, i, i, "X")
++        elseif a == "t" and b == "xu" then
++            return build_span_parts(env, units, i, i, "T")
++        end
++    end
++    return nil
++end
++
++-- Returns (direct_parts, neural_parts) for clean-pinyin sentences:
++--   direct_parts: high-confidence contextual mixed split (applied immediately)
++--   neural_parts: ambiguous mixed split for nova_mixed_lm_filter neural scoring
++local function contextual_and_short_mixed(env, units)
++    local n = #units
++    -- 1. Contextual AI compound: ai + 短剧/视频/模型/工具/输入法...
++    for i = 1, n - 2 do
++        if units[i].raw == "ai" then
++            local r2 = units[i + 1].raw .. units[i + 2].raw
++            local r3 = (i + 3 <= n) and (r2 .. units[i + 3].raw) or ""
++            if AI_RIGHT_WORDS[r2] or (r3 ~= "" and AI_RIGHT_WORDS[r3]) then
++                return build_span_parts(env, units, i, i, "AI"), nil
++            end
++        end
++    end
++
++    -- 2. Direct short tech words (api/demo/cuda) when not overlapping a Chinese word
++    for a = 1, n - 1 do
++        local raw = units[a].raw
++        for b = a + 1, math.min(n, a + 3) do
++            raw = raw .. units[b].raw
++            local canon = DIRECT_SHORT_EN[raw]
++            if canon and not (a == 1 and b == n)
++                and not is_lexicon_word(env, codes(units, a, b))
++                and not overlaps_word(env, units, a, b) then
++                return build_span_parts(env, units, a, b, canon), nil
++            end
++        end
++    end
++
++    -- 3. Ambiguous short English words -> propose to nova_mixed_lm_filter
++    for a = 1, n do
++        local raw = ""
++        for b = a, math.min(n, a + 2) do
++            raw = raw .. units[b].raw
++            local canon = NEURAL_SHORT_EN[raw]
++            if canon and not (a == 1 and b == n) then
++                local span_ok = (a == b) or (not is_lexicon_word(env, codes(units, a, b)))
++                if span_ok then
++                    local parts = build_span_parts(env, units, a, b, canon)
++                    if parts then return nil, parts end
++                end
++            end
++        end
++    end
++
++    return nil, nil
++end
++
++-- 全拼的首选该不该换成英文：返回 (纯英文字符串, 直接混输分段, 神经打分待定混输分段)。
+ local function quanpin_pick(env, word, tree)
+     local groups = quanpin._groups(env.engine.context)
+     local ok, units = pcall(quanpin._tokenize, word, "", false, "quanpin", next(groups) and groups or nil)
+-    if not ok or not units or #units == 0 then return nil, nil end
++    if not ok or not units or #units == 0 then return nil, nil, nil end
++    local ok_sl, sl_parts = pcall(contextual_single_letter, env, units)
++    if ok_sl and sl_parts then return nil, sl_parts, nil end
+     if all_clean(units, 1, #units) then
+         -- 整串是英文词、也切得成音节时，看中文是不是一个字一个字凑出来的：树里每块是一个词，
+         -- 块数等于音节数就是没有一个多字词（meeting 是「么 额 挺」、time 是「提 么」）。
+         -- 马克、那么、我们是一块，照旧中文。
+-        if words[word] and #units >= 2 and line_count(tree) == #units then return word, nil end
++        if words[word] and #units >= 2 and line_count(tree) == #units then return word, nil, nil end
+         local okr, parts = pcall(lexicon_run, env, units)
+-        return nil, (okr and parts or nil)
++        if okr and parts then return nil, parts, nil end
++        local okc, direct_parts, neural_parts = pcall(contextual_and_short_mixed, env, units)
++        if okc then return nil, direct_parts, neural_parts end
++        return nil, nil, nil
+     end
+-    if words[word] then return word, nil end
+-    if #word < 3 then return nil, nil end
++    if words[word] then return word, nil, nil end
++    if #word < 3 then return nil, nil, nil end
+     local jian, odd = 0, 0
+     for _, u in ipairs(units) do
+         if u.kind == "j" then jian = jian + 1
+@@ -537,13 +684,13 @@ local function quanpin_pick(env, word, tree)
+     local foreign = odd >= 2 or (jian + odd >= 4 and (jian + odd) * 2 >= #word)
+     if (prefix or foreign) and ((#word >= 4 and prefix) or line_count(tree) ~= 1)
+         and not is_clean(units[1]) and not typing_chinese(units, 1, #units) then
+-        return word, nil
++        return word, nil, nil
+     end
+     if #word >= 4 then
+         local ok2, parts = pcall(build_mixed, env, word, units)
+-        if ok2 and parts then return nil, parts end
++        if ok2 and parts then return nil, parts, nil end
+     end
+-    return nil, nil
++    return nil, nil, nil
+ end
+ 
+ -- 只有一块、覆盖整串的树：`标记\t起\t止\t键\t文字\t备选...`，格式见 nova_sentences 的树状候选一节。
+@@ -628,6 +775,7 @@ end
+ 
+ local function func(input, env)
+     local ctx = env.engine.context
++    ctx:set_property("nova_mixed_candidates", "")
+     sync_plugin_en_dicts(ctx)
+     local seg = not ctx.composition:empty() and ctx.composition:back() or nil
+     local word = typed(ctx)
+@@ -654,8 +802,8 @@ local function func(input, env)
+                 for rest in input:iter() do yield(rest) end
+                 return
+             end
+-            local pure_en, mixed_parts
+-            if is_quanpin then pure_en, mixed_parts = quanpin_pick(env, word, tree) end
++            local pure_en, mixed_parts, neural_parts
++            if is_quanpin then pure_en, mixed_parts, neural_parts = quanpin_pick(env, word, tree) end
+             if mixed_parts then
+                 local top, new_tree = build_mixed_tree(env, ctx, code, mixed_parts, tree)
+                 ctx:set_property("nova_tree", new_tree)
+@@ -668,6 +816,13 @@ local function func(input, env)
+                 if known and top ~= word then yield(Candidate("english", seg._start, seg._end, word, "")) end
+                 return
+             end
++            if neural_parts then
++                local mix_top, mix_tree = build_mixed_tree(env, ctx, code, neural_parts, tree)
++                if mix_top and mix_top ~= "" and mix_top ~= cand.text then
++                    local esc_tree = (mix_tree or ""):gsub("\n", "\29")
++                    ctx:set_property("nova_mixed_candidates", cand.text .. "\30" .. mix_top .. "\30" .. esc_tree)
++                end
++            end
+             if pure_en then
+                 local alts = {}
+                 if cand.text ~= pure_en then alts[1] = cand.text end
+diff --git a/nova-schema/nova.schema.yaml b/nova-schema/nova.schema.yaml
+index 8d93245..61ab0cc 100644
+--- a/nova-schema/nova.schema.yaml
++++ b/nova-schema/nova.schema.yaml
+@@ -78,6 +78,8 @@ engine:
+     - nova_lm_filter
+     # 中英混输：中文解得不好时英文当首选，不然排第 2 位。要在 GPT-2 之后，看的是最终的首选。
+     - lua_filter@*nova_english
++    # 单脑中英混排神经重排：复用已加载的单个模型（如 UER-102M-Bi WordPiece）在纯中文与混排候选间择优。
++    - nova_mixed_lm_filter
+     # 单字组词学到的词（lua/nova_pairs.lua）排第 2 位。要在 GPT-2 之后：它会重写树里的备选。
+     - lua_filter@*nova_pairs_filter
+     - lua_filter@*nova_hooks*filter

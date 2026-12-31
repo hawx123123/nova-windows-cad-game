@@ -67,6 +67,13 @@ jobs:
           path: nova-macos
           fetch-depth: 1
 
+      - name: Apply v1.0.7 single-brain mixed-input decoder patch to nova-macos
+        shell: bash
+        run: |
+          git -C nova-macos apply --check ../nova-windows/nova/patches/mixed_input_decoder.patch
+          git -C nova-macos apply ../nova-windows/nova/patches/mixed_input_decoder.patch
+          git -C nova-macos diff --stat
+
       - name: Cache C:\nova pinned dependencies (Boost, ggml, librime deps)
         uses: actions/cache@v4
         with:
@@ -196,6 +203,13 @@ jobs:
           ref: ${{ inputs.macos_ref || 'nova' }}
           path: nova-macos
           fetch-depth: 1
+
+      - name: Apply v1.0.7 single-brain mixed-input decoder patch to nova-macos
+        shell: bash
+        run: |
+          git -C nova-macos apply --check ../nova-windows/nova/patches/mixed_input_decoder.patch
+          git -C nova-macos apply ../nova-windows/nova/patches/mixed_input_decoder.patch
+          git -C nova-macos diff --stat
 
       - name: Download signed binaries (if SignPath enabled)
         if: ${{ needs.sign-binaries.result == 'success' }}

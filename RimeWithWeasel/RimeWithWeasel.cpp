@@ -1575,7 +1575,10 @@ void RimeWithWeaselHandler::_LoadAppInlinePreeditSet(WeaselSessionId ipc_id,
     _NovaInlineOverride(session_status.style);
     if (session_status.app_kind == nova::AppKind::kCad &&
         _GetAppRules().cad_enabled) {
-      session_status.style.inline_preedit = false;
+      // Show raw typed letters (c / l / tr / rec) immediately in AutoCAD's
+      // command line / Dynamic Input while short Chinese popups stay hidden.
+      session_status.style.inline_preedit = true;
+      session_status.style.preedit_type = UIStyle::COMPOSITION;
     }
   } else if (session_status.style.inline_preedit &&
              nova::inline_candidate() == 1) {
@@ -1768,10 +1771,35 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
           // no preview, fall back to composition
         }
         case UIStyle::COMPOSITION: {
+          const char* display_preedit = preedit;
+          char cad_raw_buf[4096] = {0};
+          bool used_cad_raw = false;
+          if (session_status.app_kind == nova::AppKind::kCad &&
+              _GetAppRules().cad_enabled) {
+            if (rime_api->get_property(session_id, "nova_qp_raw", cad_raw_buf,
+                                       sizeof(cad_raw_buf)) &&
+                cad_raw_buf[sizeof(cad_raw_buf) - 1] == 0 &&
+                cad_raw_buf[0] != '\0') {
+              display_preedit = cad_raw_buf;
+              used_cad_raw = true;
+            } else if (const char* inp = rime_api->get_input(session_id);
+                       inp && inp[0] != '\0') {
+              display_preedit = inp;
+              used_cad_raw = true;
+            }
+          }
           body.append(L"ctx.preedit=")
-              .append(escape_string(u8tow(preedit)))
+              .append(escape_string(u8tow(display_preedit)))
               .append(L"\n");
-          if (start <= end) {
+          if (used_cad_raw) {
+            const std::wstring end_w = u8towstring(
+                display_preedit, static_cast<int>(std::strlen(display_preedit)));
+            body.append(L"ctx.preedit.cursor=0,")
+                .append(end_w)
+                .append(L",")
+                .append(end_w)
+                .append(L"\n");
+          } else if (start <= end) {
             body.append(L"ctx.preedit.cursor=")
                 .append(u8towstring(preedit, start))
                 .append(L",")
