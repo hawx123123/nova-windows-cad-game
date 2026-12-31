@@ -228,6 +228,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          NOVA_MODEL_URL: https://github.com/nova-ime/nova-model/releases/download/v1
         run: |
           set -euo pipefail
           # Ensure python3 resolves to actions/setup-python instead of the WindowsApps stub,
