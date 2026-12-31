@@ -4,7 +4,68 @@
 #include "ResponseParser.h"
 #include "CandidateList.h"
 #include <NovaDiagLog.h>
+#include <imm.h>
 #include <cstdlib>
+
+namespace {
+// Dynamically query IMM32 composition/candidate window coordinates for legacy
+// MFC/IMM32 apps (such as AutoCAD AcMTextEditor, ZWCAD, GstarCAD) without
+// adding a static imm32.lib dependency.
+bool TryGetImm32CaretRect(HWND hwnd, RECT* outRc) {
+  if (!hwnd || !outRc)
+    return false;
+  HMODULE hImm = ::GetModuleHandleW(L"imm32.dll");
+  if (!hImm)
+    return false;
+  using GetCtxFn = HIMC(WINAPI*)(HWND);
+  using RelCtxFn = BOOL(WINAPI*)(HWND, HIMC);
+  using GetCompWinFn = BOOL(WINAPI*)(HIMC, LPCOMPOSITIONFORM);
+  using GetCandWinFn = BOOL(WINAPI*)(HIMC, DWORD, LPCANDIDATEFORM);
+  auto pGetCtx =
+      reinterpret_cast<GetCtxFn>(::GetProcAddress(hImm, "ImmGetContext"));
+  auto pRelCtx =
+      reinterpret_cast<RelCtxFn>(::GetProcAddress(hImm, "ImmReleaseContext"));
+  auto pGetComp = reinterpret_cast<GetCompWinFn>(
+      ::GetProcAddress(hImm, "ImmGetCompositionWindow"));
+  auto pGetCand = reinterpret_cast<GetCandWinFn>(
+      ::GetProcAddress(hImm, "ImmGetCandidateWindow"));
+  if (!pGetCtx || !pRelCtx)
+    return false;
+  HIMC himc = pGetCtx(hwnd);
+  if (!himc)
+    return false;
+  bool ok = false;
+  if (pGetComp) {
+    COMPOSITIONFORM cf = {};
+    if (pGetComp(himc, &cf) &&
+        (cf.dwStyle & (CFS_POINT | CFS_FORCE_POSITION | CFS_RECT)) != 0) {
+      POINT pt = cf.ptCurrentPos;
+      if (!(pt.x <= 2 && pt.y <= 2) && pt.x > -4000 && pt.y > -4000 &&
+          pt.x < 16000 && pt.y < 16000) {
+        ::ClientToScreen(hwnd, &pt);
+        *outRc = RECT{pt.x, pt.y, pt.x + 1, pt.y + 22};
+        ok = true;
+      }
+    }
+  }
+  if (!ok && pGetCand) {
+    CANDIDATEFORM cdf = {};
+    cdf.dwIndex = 0;
+    if (pGetCand(himc, 0, &cdf) &&
+        (cdf.dwStyle & (CFS_CANDIDATEPOS | CFS_EXCLUDE)) != 0) {
+      POINT pt = cdf.ptCurrentPos;
+      if (!(pt.x <= 2 && pt.y <= 2) && pt.x > -4000 && pt.y > -4000 &&
+          pt.x < 16000 && pt.y < 16000) {
+        ::ClientToScreen(hwnd, &pt);
+        *outRc = RECT{pt.x, pt.y, pt.x + 1, pt.y + 22};
+        ok = true;
+      }
+    }
+  }
+  pRelCtx(hwnd, himc);
+  return ok;
+}
+}  // namespace
 
 BOOL WeaselTSF::_StartCompositionSync(TfEditCookie ec, ITfContext* pContext) {
   if (!pContext)
@@ -334,16 +395,18 @@ bool WeaselTSF::_QueryCompositionPositionSync(TfEditCookie ec,
   TF_SELECTION selection = {};
   ULONG nSelection = 0;
 
+  HWND viewWnd = NULL;
   HWND refWnd = NULL;
   {
-    HWND viewWnd = NULL;
     if (pContextView->GetWnd(&viewWnd) == S_OK && viewWnd)
       refWnd = ::GetAncestor(viewWnd, GA_ROOT);
   }
   if (!refWnd)
     refWnd = ::GetForegroundWindow();
+  HWND focusWnd = ::GetFocus();
 
   const bool gameOverlay = _IsGameForceOverlay();
+  const bool isCad = (_appKind == nova::AppKind::kCad && _appRules.cad_enabled);
   if (gameOverlay && _appRules.game_always_safe_anchor) {
     RECT safeRc = _BuildGameSafeAnchorRect(refWnd);
     _SetCompositionPosition(safeRc);
@@ -375,7 +438,7 @@ bool WeaselTSF::_QueryCompositionPositionSync(TfEditCookie ec,
   // Without inline preedit the composition is empty, so its start is still
   // the caret where this input began.
   const bool fixed = pComposition != nullptr;
-  if (fixed && _inputRcSet) {
+  if (fixed && _inputRcSet && !isCad) {
     _SetCompositionPosition(_inputRc);
     return true;
   }
@@ -383,6 +446,14 @@ bool WeaselTSF::_QueryCompositionPositionSync(TfEditCookie ec,
   RECT wr = {};
   const bool hasWr = refWnd && ::GetWindowRect(refWnd, &wr) &&
                      (wr.right > wr.left) && (wr.bottom > wr.top);
+  RECT viewWr = {};
+  const bool hasViewWr = viewWnd && ::GetWindowRect(viewWnd, &viewWr) &&
+                         (viewWr.right > viewWr.left) &&
+                         (viewWr.bottom > viewWr.top);
+  RECT focusWr = {};
+  const bool hasFocusWr = focusWnd && ::GetWindowRect(focusWnd, &focusWr) &&
+                          (focusWr.right > focusWr.left) &&
+                          (focusWr.bottom > focusWr.top);
 
   auto in_window = [&](const RECT& r) -> bool {
     if (r.left == 0 && r.top == 0 && r.right == 0 && r.bottom == 0)
@@ -397,10 +468,16 @@ bool WeaselTSF::_QueryCompositionPositionSync(TfEditCookie ec,
            r.top >= wr.top - kMargin && r.top <= wr.bottom + kMargin;
   };
   auto is_corner_point = [&](const RECT& r) -> bool {
-    if (gameOverlay && hasWr) {
+    if ((gameOverlay || isCad) && hasWr) {
       if (std::abs(r.left - wr.left) <= 8 && std::abs(r.top - wr.top) <= 8)
         return true;
       if (r.left == 0 && r.top == 0)
+        return true;
+      if (hasViewWr && std::abs(r.left - viewWr.left) <= 8 &&
+          std::abs(r.top - viewWr.top) <= 8)
+        return true;
+      if (hasFocusWr && std::abs(r.left - focusWr.left) <= 8 &&
+          std::abs(r.top - focusWr.top) <= 8)
         return true;
     }
     if (!hasWr || r.bottom > r.top || r.right > r.left)
@@ -409,6 +486,57 @@ bool WeaselTSF::_QueryCompositionPositionSync(TfEditCookie ec,
            (std::abs(r.left - wr.right) <= 2 &&
             std::abs(r.top - wr.bottom) <= 2);
   };
+
+  // AutoCAD / ZWCAD / GstarCAD MTEXT & legacy MFC editors update the real
+  // caret via IMM32 (ImmSetCompositionWindow) or Win32 Caret (GUITHREADINFO /
+  // GetCaretPos), while CUAS GetTextExt often returns a stale viewport-origin
+  // coordinate. Prefer real IMM32 / Win32 caret first in CAD apps!
+  if (isCad) {
+    RECT cadRc = {};
+    const char* cadSrc = nullptr;
+    if ((focusWnd && TryGetImm32CaretRect(focusWnd, &cadRc) &&
+         in_window(cadRc) && !is_corner_point(cadRc)) ||
+        (viewWnd && viewWnd != focusWnd &&
+         TryGetImm32CaretRect(viewWnd, &cadRc) && in_window(cadRc) &&
+         !is_corner_point(cadRc))) {
+      cadSrc = "cad_imm32";
+    }
+    if (!cadSrc) {
+      GUITHREADINFO gti = {};
+      gti.cbSize = sizeof(gti);
+      if (::GetGUIThreadInfo(::GetCurrentThreadId(), &gti) && gti.hwndCaret &&
+          !(gti.rcCaret.left <= 2 && gti.rcCaret.top <= 2)) {
+        RECT r = gti.rcCaret;
+        ::MapWindowPoints(gti.hwndCaret, HWND_DESKTOP,
+                          reinterpret_cast<LPPOINT>(&r), 2);
+        if (in_window(r) && !is_corner_point(r)) {
+          if (r.bottom <= r.top)
+            r.bottom = r.top + 22;
+          cadRc = r;
+          cadSrc = "cad_gti";
+        }
+      }
+    }
+    if (!cadSrc && focusWnd) {
+      POINT pt = {};
+      if (::GetCaretPos(&pt) && !(pt.x <= 2 && pt.y <= 2)) {
+        ::ClientToScreen(focusWnd, &pt);
+        RECT r = {pt.x, pt.y, pt.x + 1, pt.y + 22};
+        if (in_window(r) && !is_corner_point(r)) {
+          cadRc = r;
+          cadSrc = "cad_caret";
+        }
+      }
+    }
+    if (cadSrc) {
+      nova_diag::LogIfChanged(
+          "tsf.pos", cadSrc,
+          nova_diag::Format("rc=(%ld,%ld,%ld,%ld)", cadRc.left, cadRc.top,
+                            cadRc.right, cadRc.bottom));
+      _SetCompositionPosition(cadRc);
+      return true;
+    }
+  }
 
   com_ptr<ITfRange> pRange;
   if (pComposition != nullptr && pComposition->GetRange(&pRange) == S_OK) {
@@ -492,7 +620,8 @@ bool WeaselTSF::_QueryCompositionPositionSync(TfEditCookie ec,
 
   GUITHREADINFO gti = {};
   gti.cbSize = sizeof(gti);
-  if (::GetGUIThreadInfo(::GetCurrentThreadId(), &gti) && gti.hwndCaret) {
+  if (::GetGUIThreadInfo(::GetCurrentThreadId(), &gti) && gti.hwndCaret &&
+      !(gti.rcCaret.left <= 2 && gti.rcCaret.top <= 2)) {
     fallback = gti.rcCaret;
     ::MapWindowPoints(gti.hwndCaret, HWND_DESKTOP,
                       reinterpret_cast<LPPOINT>(&fallback), 2);
@@ -505,12 +634,11 @@ bool WeaselTSF::_QueryCompositionPositionSync(TfEditCookie ec,
     }
   }
   if (!haveCaret) {
-    HWND focusWnd = ::GetFocus();
     POINT pt = {};
-    if (focusWnd && ::GetCaretPos(&pt)) {
+    if (focusWnd && ::GetCaretPos(&pt) && !(pt.x <= 2 && pt.y <= 2)) {
       ::ClientToScreen(focusWnd, &pt);
       RECT cr = {pt.x, pt.y, pt.x + 1, pt.y + 20};
-      if (in_window(cr) && !(pt.x == 0 && pt.y == 0)) {
+      if (in_window(cr) && !is_corner_point(cr)) {
         fallback = cr;
         haveCaret = true;
         haveFallback = true;
@@ -524,6 +652,17 @@ bool WeaselTSF::_QueryCompositionPositionSync(TfEditCookie ec,
     haveCaret = true;
     haveFallback = true;
     src = "tsf0";
+  }
+  if (!haveFallback && isCad) {
+    POINT pt = {};
+    if (::GetCursorPos(&pt)) {
+      RECT cr = {pt.x, pt.y + 18, pt.x + 1, pt.y + 40};
+      if (in_window(cr)) {
+        fallback = cr;
+        haveFallback = true;
+        src = "cad_cursor";
+      }
+    }
   }
   if (!haveFallback && gameOverlay) {
     fallback = _BuildGameSafeAnchorRect(refWnd);
