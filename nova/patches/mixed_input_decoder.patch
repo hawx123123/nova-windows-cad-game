@@ -537,7 +537,7 @@ index 153952d..9c7f9b9 100644
  
  static void rime_nova_lm_finalize() {
 diff --git a/nova-schema/lua/nova_english.lua b/nova-schema/lua/nova_english.lua
-index 5f09851..22461c2 100644
+index 5f09851..ecfdcf0 100644
 --- a/nova-schema/lua/nova_english.lua
 +++ b/nova-schema/lua/nova_english.lua
 @@ -27,20 +27,105 @@ local quanpin = require("nova_quanpin")
@@ -1170,7 +1170,7 @@ index 5f09851..22461c2 100644
      if #units < 2 then return nil end
      local spans, r, c = {}, 0, 0
      for i, u in ipairs(units) do
-@@ -512,38 +1042,1015 @@ local function lexicon_run(env, units)
+@@ -512,38 +1042,1027 @@ local function lexicon_run(env, units)
      return parts
  end
  
@@ -1893,6 +1893,14 @@ index 5f09851..22461c2 100644
 +        return table.concat(t)
 +    end
 +
++    -- Check whether span [i..b] inside `cn_u` forms part of a 2-char Chinese lexicon word
++    -- with its immediate left/right neighbor (e.g. 半年/笔记/拍板/新版/返回/快满 when `seen_en == true`).
++    local function cn_overlaps_lex2(cn_u, i, b)
++        if i > 1 and is_lexicon_word(env, cn_codes(cn_u, i - 1, i)) then return true end
++        if b < #cn_u and is_lexicon_word(env, cn_codes(cn_u, b, b + 1)) then return true end
++        return false
++    end
++
 +    -- Find up to 2 ambiguous dual-valid spans inside `cn_u` for Layer 3 PMI/LLR.
 +    local function find_ambig_in_cn(cn_u, allow_bypass_orphan)
 +        local found = {}
@@ -1912,6 +1920,10 @@ index 5f09851..22461c2 100644
 +                    local is_orp = nil
 +                    if not allow_bypass_orphan then
 +                        is_orp = upstream_orphan_info(upstream, cn_u[i].c0, cn_u[b].c1)
++                    elseif rsub ~= "ai" and cn_overlaps_lex2(cn_u, i, b) then
++                        -- Guard non-`ai` short dual-valid words (`ban/bi/fan/man/pin/can`) after an earlier
++                        -- English word from splitting real 2-char Chinese words (`半年`/`笔记`/`拍板`/`返回`/`快满`)!
++                        is_orp = false
 +                    end
 +                    if span_ok and is_orp ~= false then
 +                        best_b, best_key, best_canon = b, rsub, canon
@@ -2211,7 +2223,7 @@ index 5f09851..22461c2 100644
  end
  
  -- 只有一块、覆盖整串的树：`标记\t起\t止\t键\t文字\t备选...`，格式见 nova_sentences 的树状候选一节。
-@@ -581,8 +2088,10 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+@@ -581,8 +2100,10 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
          texts[#texts + 1] = text
      end
  
@@ -2222,7 +2234,7 @@ index 5f09851..22461c2 100644
              local seg_code = code:sub(p.c0 + 1, p.c1)
              local alts = {}
              if cursor ~= nil and cursor > p.c0 and cursor <= p.c1 then
-@@ -590,13 +2099,34 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+@@ -590,13 +2111,34 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
                  if cn_fb and cn_fb ~= p.en then alts[1] = cn_fb end
              end
              emit_block(p.c0, p.c1, seg_code, p.en, true, alts)
@@ -2260,7 +2272,7 @@ index 5f09851..22461c2 100644
              else
                  local segs = p.cn_units and segment_chinese(env, p.cn_units) or nil
                  if segs and #segs > 0 then
-@@ -607,12 +2137,6 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+@@ -607,12 +2149,6 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
                          end
                          emit_block(sb.c0, sb.c1, sb.code, sb.text, false, alts)
                      end
@@ -2273,7 +2285,7 @@ index 5f09851..22461c2 100644
                  end
              end
          end
-@@ -624,21 +2148,29 @@ end
+@@ -624,21 +2160,29 @@ end
  local function init(env)
      load_words()
      env.translator = Component.Translator(env.engine, "", "script_translator@translator")
@@ -2303,7 +2315,7 @@ index 5f09851..22461c2 100644
          for cand in input:iter() do yield(cand) end
          return
      end
-@@ -649,15 +2181,25 @@ local function func(input, env)
+@@ -649,15 +2193,25 @@ local function func(input, env)
              first = cand
              local tree = ctx:get_property("nova_tree") or ""
              if chosen_in(tree) or cand.type == "date" or cand.type == "nova_phrase" then
@@ -2332,7 +2344,7 @@ index 5f09851..22461c2 100644
                  ctx:set_property("nova_tree", new_tree)
                  ctx:set_property("nova_tree_input", ctx.input)
                  yield(Candidate("english", seg._start, seg._end, top, ""))
-@@ -669,6 +2211,7 @@ local function func(input, env)
+@@ -669,6 +2223,7 @@ local function func(input, env)
                  return
              end
              if pure_en then
