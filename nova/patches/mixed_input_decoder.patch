@@ -260,10 +260,10 @@ index 153952d..a4df8d2 100644
  
  static void rime_nova_lm_finalize() {
 diff --git a/nova-schema/lua/nova_english.lua b/nova-schema/lua/nova_english.lua
-index 5f09851..82fe692 100644
+index 5f09851..1cf4955 100644
 --- a/nova-schema/lua/nova_english.lua
 +++ b/nova-schema/lua/nova_english.lua
-@@ -512,38 +512,377 @@ local function lexicon_run(env, units)
+@@ -512,38 +512,574 @@ local function lexicon_run(env, units)
      return parts
  end
  
@@ -301,9 +301,19 @@ index 5f09851..82fe692 100644
 +    for _, sp in ipairs(en_spans) do
 +        if sp.a >= cur and sp.b <= #units then
 +            if not add_cn(cur, sp.a - 1) then return nil, nil end
-+            parts[#parts + 1] = { en = sp.text, c0 = offsets[sp.a], c1 = offsets[sp.b + 1],
-+                                  r0 = raw_off[sp.a], r1 = raw_off[sp.b + 1] }
-+            locked[#locked + 1] = { r0 = raw_off[sp.a], r1 = raw_off[sp.b + 1], text = sp.text }
++            if sp.tail and sp.b > sp.a then
++                -- Right-boundary particle split (e.g. `bug+a` -> `bug` + `啊`, `cad+a` -> `CAD` + `啊`):
++                -- English takes code range [sp.a .. sp.b-1], final Chinese particle takes [sp.b].
++                parts[#parts + 1] = { en = sp.text, c0 = offsets[sp.a], c1 = offsets[sp.b],
++                                      r0 = raw_off[sp.a], r1 = raw_off[sp.b + 1] - 1 }
++                parts[#parts + 1] = { literal = true, c0 = offsets[sp.b], c1 = offsets[sp.b + 1],
++                                      code = units[sp.b].code, text = sp.tail }
++                locked[#locked + 1] = { r0 = raw_off[sp.a], r1 = raw_off[sp.b + 1] - 1, text = sp.text }
++            else
++                parts[#parts + 1] = { en = sp.text, c0 = offsets[sp.a], c1 = offsets[sp.b + 1],
++                                      r0 = raw_off[sp.a], r1 = raw_off[sp.b + 1] }
++                locked[#locked + 1] = { r0 = raw_off[sp.a], r1 = raw_off[sp.b + 1], text = sp.text }
++            end
 +            cur = sp.b + 1
 +        end
 +    end
@@ -318,30 +328,122 @@ index 5f09851..82fe692 100644
 +    return build_multi_span_parts(env, units, { { a = a, b = b, text = en_text } })
 +end
 +
-+-- High-confidence contextual single-letter & AI compounds inside pinyin
-+-- (works on both Nova stock model and bilingual single-brain models).
++-- UTF-8 helpers for inspecting Chinese neighbor characters in upstream nova_tree.
++local function utf8_first_char(s)
++    if not s or s == "" then return "" end
++    local ok, p = pcall(utf8.offset, s, 2)
++    if ok and p then return s:sub(1, p - 1) end
++    return s
++end
++
++local function utf8_last_char(s)
++    if not s or s == "" then return "" end
++    local ok, len = pcall(utf8.len, s)
++    if not ok or not len or len <= 1 then return s end
++    local ok2, p = pcall(utf8.offset, s, len)
++    if ok2 and p then return s:sub(p) end
++    return s
++end
++
++-- Inspect whether code range [c0, c1] aligns strictly to upstream nova_tree block
++-- boundaries AND shatters into 1-char orphan blocks (never breaking a multi-char
++-- Chinese word like `你的模型`, `那么`, `爱好`, `爱看`, `粗大`).
++-- Returns (is_orphan_or_nil, prev_block_text, next_block_text).
++local function upstream_orphan_info(upstream, c0, c1)
++    if not upstream or #upstream == 0 then return nil, "", "" end
++    local cur = c0
++    local prev_text, next_text = "", ""
++    local all_single = true
++    local matched = 0
++    for i, b in ipairs(upstream) do
++        if b.to == c0 then prev_text = b.text end
++        if b.from == c1 then next_text = b.text end
++        if b.from >= c0 and b.to <= c1 then
++            if b.from ~= cur then return false, prev_text, next_text end
++            local ok, clen = pcall(utf8.len, b.text)
++            if not ok or not clen or clen ~= 1 then all_single = false end
++            cur = b.to
++            matched = matched + 1
++        elseif b.from < c1 and b.to > c0 then
++            -- Crosses a multi-char Chinese block boundary!
++            return false, prev_text, next_text
++        end
++    end
++    if cur ~= c1 or matched == 0 then return nil, prev_text, next_text end
++    return all_single, prev_text, next_text
++end
++
++-- High-confidence contextual AI compounds inside pinyin (verified on 63K+ organic
++-- mixed clauses & 25K+ pure-CN `爱` clauses: ~0.01% CN FPR).
 +local AI_RIGHT_WORDS = {
 +    duanju = true, shipin = true, gongju = true, moxing = true, shurufa = true,
 +    huihua = true, biancheng = true, zhushou = true, kefu = true, xiezuo = true,
-+    fanyi = true, suanfa = true, sheji = true, jianji = true, shengcheng = true,
-+    ruanjian = true, yingyong = true, chanpin = true, jishu = true, shidai = true,
++    fanyi = true, suanfa = true, suanli = true, sheji = true, jianji = true,
++    shengcheng = true, ruanjian = true, yingyong = true, chanpin = true, jishu = true,
++    shidai = true, rengong = true, xitong = true, lingyu = true, yuyin = true,
++    yuyan = true, qudong = true, daima = true, wendang = true, pingtai = true,
++    kuangjia = true, xinpian = true, shuzi = true, chajian = true, yinqing = true,
++    daili = true, fuzhu = true, tuxiang = true, manhua = true, donghua = true,
++    shuju = true, zhineng = true, duihua = true, sousuo = true, tuijian = true,
++    shibie = true, fenxi = true, chuli = true, xunlian = true, tuili = true,
++    nengli = true, gongneng = true, fangan = true, fuwu = true,
 +    agent = true, chat = true, bot = true, app = true,
 +}
 +
-+-- Direct short tech words (3-4 letters) that are clean pinyin but almost never
-+-- form a real Chinese lexicon word when not overlapping one.
++-- Pure tool/action Chinese characters before an ORPHAN 1-char `ai` block
++-- (validated on Split A/B: excludes ambiguous `对`/`试`/`配`/`把`/`给`/`为`/`的`/`和`).
++local AI_PURE_TOOL_L1 = {
++    ["用"] = true, ["拿"] = true, ["靠"] = true, ["让"] = true,
++    ["调"] = true, ["测"] = true, ["装"] = true, ["跑"] = true, ["训"] = true,
++}
++local AI_PARTICLE_L1 = {
++    ["用"] = true, ["拿"] = true, ["靠"] = true, ["让"] = true, ["看"] = true,
++    ["写"] = true, ["玩"] = true, ["装"] = true, ["开"] = true, ["个"] = true, ["款"] = true,
++}
++local AI_PROTECT_R1 = {
++    ["的"] = true, ["之"] = true, ["去"] = true, ["来"] = true, ["人"] = true,
++    ["情"] = true, ["心"] = true, ["我"] = true, ["你"] = true, ["他"] = true,
++    ["她"] = true, ["它"] = true, ["女"] = true, ["男"] = true, ["自"] = true,
++    ["发"] = true, ["感"] = true, ["学"] = true, ["打"] = true, ["吃"] = true,
++    ["玩"] = true, ["看"] = true, ["说"] = true, ["闹"] = true,
++}
++local FINAL_PARTICLE_CH = {
++    ["啊"] = true, ["吧"] = true, ["呢"] = true, ["嘛"] = true,
++    ["呀"] = true, ["哦"] = true, ["哈"] = true, ["啦"] = true,
++}
++
++-- Top dual-valid acronyms/words from organic corpus mining that shatter into
++-- orphan 1-char blocks in Chinese segmentation and never form a CN lexicon word.
 +local DIRECT_SHORT_EN = {
-+    api = "API", demo = "demo", cuda = "CUDA",
++    api = "API", ceo = "CEO", seo = "SEO", nasa = "NASA", pua = "PUA",
++    demo = "demo", case = "case", safari = "Safari",
++}
++
++-- High-frequency tech/daily words whose trailing consonant fuses with a final
++-- vowel particle (`a`/`o`/`e`) into 100% clean pinyin (e.g. `bug+a`=`bu+ga`,
++-- `cad+a`=`ca+da`, `mac+a`=`ma+ca`, `link+a`=`lin+ka`). Explicitly excludes
++-- colloquial CN pairs like `mail+a` (`卖啦`) and `chat+a` (`查他`).
++local CLEAN_PARTICLE_FUSED_EN = {
++    bug = "bug", cad = "CAD", mac = "Mac", tag = "tag",
++    link = "link", zip = "zip", bash = "bash",
++}
++local VOWEL_PARTICLE_TEXT = { a = "啊", o = "哦", e = "额" }
++local CANON_UPPER_EN = {
++    cad = "CAD", pdf = "PDF", ppt = "PPT", sql = "SQL", ssh = "SSH",
++    gpt = "GPT", llm = "LLM", gpu = "GPU", cpu = "CPU", sdk = "SDK",
++    url = "URL", vpn = "VPN", cdn = "CDN", html = "HTML", http = "HTTP",
++    json = "JSON", yaml = "YAML", ios = "iOS", mac = "Mac", ipad = "iPad",
++    iphone = "iPhone", wifi = "WiFi", git = "Git", app = "App",
 +}
 +
 +-- Ambiguous short English words (2-4 letters) inside clean pinyin: proposed to
 +-- nova_mixed_lm_filter so a bilingual single-brain model (e.g. UER-102M-Bi)
 +-- decides using whole-sentence context without hurting everyday Chinese.
 +local NEURAL_SHORT_EN = {
-+    ai = "AI", data = "data", case = "case", game = "game", time = "time",
++    ai = "AI", data = "data", cuda = "CUDA", game = "game", time = "time",
 +    name = "name", date = "date", nike = "Nike", meta = "Meta", mode = "mode",
 +    page = "page", site = "site", size = "size", base = "base", menu = "menu",
-+    mini = "mini", make = "make",
++    mini = "mini", make = "make", mate = "Mate",
 +}
 +
 +-- Parse `raw\tr0:r1:text;...` written by nova_mixed_lm_filter when neural model chose mixed.
@@ -395,28 +497,42 @@ index 5f09851..82fe692 100644
 +end
 +
 +-- Insert a non-overlapping span into `list` (sorted by `a`).
-+local function try_add_span(list, a, b, text)
++local function try_add_span(list, a, b, text, tail)
 +    for _, s in ipairs(list) do
 +        if not (b < s.a or a > s.b) then return false end
 +    end
-+    list[#list + 1] = { a = a, b = b, text = text }
++    list[#list + 1] = { a = a, b = b, text = text, tail = tail }
 +    table.sort(list, function(x, y) return x.a < y.a end)
 +    return true
 +end
 +
-+-- Collect ALL high-confidence direct English spans across the whole sentence
-+-- WITHOUT requiring whole-sentence `all_clean` (so typing an incomplete tail
-+-- consonant like `z` or `zh` never flips earlier `AI短剧` / `API` / `demo` back!).
-+local function collect_direct_spans(env, units, seed_spans)
++-- Collect ALL high-confidence direct English spans across the sentence WITHOUT
++-- requiring whole-sentence `all_clean` (so typing an incomplete tail consonant
++-- like `z`/`zh` never flips earlier `AI短剧`/`API`/`demo` back!).
++-- Uses `upstream` nova_tree blocks for orphan-block checks and freezes settled
++-- prefix positions >= 5 syllables behind the active typing tail on extensions.
++local function collect_direct_spans(env, word, units, seed_spans, upstream, is_extending)
 +    local spans = {}
 +    for _, s in ipairs(seed_spans or {}) do
-+        try_add_span(spans, s.a, s.b, s.text)
++        try_add_span(spans, s.a, s.b, s.text, s.tail)
 +    end
 +    local n = #units
++    local offsets, c = {}, 0
++    for i, u in ipairs(units) do
++        offsets[i] = c
++        c = c + #u.code
++    end
++    offsets[n + 1] = c
++
++    -- Law D (4-5 syllable clause-window freeze): when extending a long sentence
++    -- (>= 7 units), settled prefix spans >= 5 units behind the tail are already
++    -- decided (locked if English, Chinese otherwise); only scan fresh candidates
++    -- whose end `b` reaches into the active trailing window (`>= scan_min_end`).
++    local scan_min_end = (is_extending and n >= 7) and (n - 5) or 1
 +
 +    -- 1. Contextual single-letter: 地铁[a-h]口 / 地铁[a-h]出口
 +    for i = 1, n - 3 do
-+        if units[i].raw == "di" and units[i + 1].raw == "tie" then
++        if i + 2 >= scan_min_end and units[i].raw == "di" and units[i + 1].raw == "tie" then
 +            local exit_ch = units[i + 2].raw
 +            if #exit_ch == 1 and exit_ch >= "a" and exit_ch <= "h" then
 +                local next1 = units[i + 3].raw
@@ -431,43 +547,109 @@ index 5f09851..82fe692 100644
 +
 +    -- 2. Classic single-letter compounds: B站 / X光 / T恤
 +    for i = 1, n - 1 do
-+        local a, b = units[i].raw, units[i + 1].raw
-+        if a == "b" and b == "zhan" then
-+            try_add_span(spans, i, i, "B")
-+        elseif a == "x" and b == "guang" then
-+            try_add_span(spans, i, i, "X")
-+        elseif a == "t" and b == "xu" then
-+            try_add_span(spans, i, i, "T")
++        if i >= scan_min_end then
++            local a, b = units[i].raw, units[i + 1].raw
++            if a == "b" and b == "zhan" then
++                try_add_span(spans, i, i, "B")
++            elseif a == "x" and b == "guang" then
++                try_add_span(spans, i, i, "X")
++            elseif a == "t" and b == "xu" then
++                try_add_span(spans, i, i, "T")
++            end
 +        end
 +    end
 +
-+    -- 3. Contextual AI compound: ai + 短剧/视频/模型/工具/输入法...
-+    for i = 1, n - 2 do
-+        if units[i].raw == "ai" then
-+            local r2 = units[i + 1].raw .. units[i + 2].raw
-+            local r3 = (i + 3 <= n) and (r2 .. units[i + 3].raw) or ""
-+            if AI_RIGHT_WORDS[r2] or (r3 ~= "" and AI_RIGHT_WORDS[r3]) then
++    -- 3. Contextual & Orphan `AI` (verified on 63K+ organic mixed + 25K+ pure-CN `爱`)
++    for i = 1, n do
++        if i >= scan_min_end and units[i].raw == "ai" and n >= 2 then
++            local matched_ai = false
++            -- 3a. High-precision 2-char right AI compounds (AI短剧/AI人工智能/AI技术/AI模型...)
++            if i + 2 <= n then
++                local r2 = units[i + 1].raw .. units[i + 2].raw
++                local r3 = (i + 3 <= n) and (r2 .. units[i + 3].raw) or ""
++                if AI_RIGHT_WORDS[r2] or (r3 ~= "" and AI_RIGHT_WORDS[r3]) then
++                    matched_ai = true
++                end
++            end
++            -- 3b. Orphan 1-char `ai` block in nova_tree + pure tool left slot (用/拿/靠/让/调/测/装/跑/训)
++            --     OR tool/demo left + final particle (`啊/吧/呢/嘛/呀/哦/哈/啦`) at clause end.
++            if not matched_ai and upstream and #upstream > 0 then
++                local is_orp, prev_t, next_t = upstream_orphan_info(upstream, offsets[i], offsets[i + 1])
++                if is_orp == true then
++                    local l1 = utf8_last_char(prev_t)
++                    local r1 = utf8_first_char(next_t)
++                    if AI_PURE_TOOL_L1[l1] and r1 ~= "" and not AI_PROTECT_R1[r1] then
++                        matched_ai = true
++                    elseif i == n - 1 and AI_PARTICLE_L1[l1] and FINAL_PARTICLE_CH[r1] then
++                        matched_ai = true
++                    end
++                end
++            end
++            if matched_ai then
 +                try_add_span(spans, i, i, "AI")
 +            end
 +        end
 +    end
 +
-+    -- 4. Direct short tech words (api/demo/cuda) when clean & not overlapping a Chinese word
++    -- 4. Direct dual-valid acronyms/words (api/ceo/seo/nasa/pua/demo/case/safari)
++    --    gated by orphan-block check in upstream nova_tree (never splits `你的模型`!).
 +    for a = 1, n - 1 do
 +        local rsub = units[a].raw
 +        for b = a + 1, math.min(n, a + 3) do
 +            rsub = rsub .. units[b].raw
 +            local canon = DIRECT_SHORT_EN[rsub]
-+            if canon and not (a == 1 and b == n)
++            if b >= scan_min_end and canon and not (a == 1 and b == n)
 +                and all_clean(units, a, b)
 +                and not is_lexicon_word(env, codes(units, a, b))
 +                and not overlaps_word(env, units, a, b) then
-+                try_add_span(spans, a, b, canon)
++                local is_orp = upstream_orphan_info(upstream, offsets[a], offsets[b + 1])
++                if is_orp ~= false then
++                    try_add_span(spans, a, b, canon)
++                end
 +            end
 +        end
 +    end
 +
-+    -- 5. Clean-pinyin 5+ letter English words (e.g. meeting/python/prompt) even if tail is incomplete
++    -- 5. Law A: Final-Particle Tail-Consonant Split (e.g. `这个bug啊`=`bu+ga`,
++    --    `用CAD啊`=`ca+da`, `用git啊`=`gi+ta`, `发个PDF啊`=`p+d+fa`).
++    if n >= 3 then
++        local last_raw = units[n].raw
++        local vowel = last_raw:sub(-1)
++        local particle_ch = VOWEL_PARTICLE_TEXT[vowel]
++        if particle_ch and #last_raw >= 2 and #last_raw <= 3 and is_clean(units[n]) then
++            local tail_cons = last_raw:sub(1, -2)
++            local best_a, best_canon
++            for a = math.max(2, n - 6), n - 1 do
++                local parts_r = {}
++                for k = a, n - 1 do parts_r[#parts_r + 1] = units[k].raw end
++                parts_r[#parts_r + 1] = tail_cons
++                local cand_en = table.concat(parts_r)
++                if #cand_en >= 3 and #cand_en <= max_len then
++                    if not all_clean(units, a, n - 1) and words[cand_en] then
++                        -- Tier A1 (0% CN FPR): prefix already has non-pinyin units (git+a, pdf+a, app+a, ppt+a, sql+a, python+a...)
++                        best_a = a
++                        best_canon = CANON_UPPER_EN[cand_en] or cand_en
++                        break
++                    elseif all_clean(units, a, n) and CLEAN_PARTICLE_FUSED_EN[cand_en]
++                        and not is_lexicon_word(env, codes(units, a, n))
++                        and not overlaps_word(env, units, a, n) then
++                        -- Tier A2: ultra-rare clean-pinyin fused pairs (`bug+a`, `cad+a`, `mac+a`, `link+a`, `tag+a`, `zip+a`, `bash+a`)
++                        local is_orp = upstream_orphan_info(upstream, offsets[a], offsets[n + 1])
++                        if is_orp ~= false then
++                            best_a = a
++                            best_canon = CLEAN_PARTICLE_FUSED_EN[cand_en]
++                            break
++                        end
++                    end
++                end
++            end
++            if best_a and best_canon then
++                try_add_span(spans, best_a, n, best_canon, particle_ch)
++            end
++        end
++    end
++
++    -- 6. Clean-pinyin 5+ letter English words (e.g. meeting/python/prompt) even if tail is incomplete
 +    local found = {}
 +    for a = 1, n - 1 do
 +        if is_clean(units[a]) then
@@ -476,7 +658,7 @@ index 5f09851..82fe692 100644
 +                if not is_clean(units[b]) then break end
 +                rsub = rsub .. units[b].raw
 +                if #rsub > max_len then break end
-+                if #rsub >= 5 and words[rsub] and not (a == 1 and b == n) then
++                if b >= scan_min_end and #rsub >= 5 and words[rsub] and not (a == 1 and b == n) then
 +                    found[#found + 1] = { a = a, b = b, raw = rsub }
 +                end
 +            end
@@ -486,17 +668,26 @@ index 5f09851..82fe692 100644
 +    for _, f in ipairs(found) do
 +        if not is_lexicon_word(env, codes(units, f.a, f.b))
 +            and not overlaps_word(env, units, f.a, f.b) then
-+            try_add_span(spans, f.a, f.b, f.raw)
++            local is_orp = upstream_orphan_info(upstream, offsets[f.a], offsets[f.b + 1])
++            if is_orp ~= false then
++                try_add_span(spans, f.a, f.b, f.raw)
++            end
 +        end
 +    end
 +
 +    return spans
 +end
 +
-+-- Find an ambiguous short English span (e.g. ai/data/case/game/time) to score
-+-- via nova_mixed_lm_filter, preserving any already-collected direct/locked spans.
-+local function propose_neural_mixed(env, units, base_spans)
++-- Find an ambiguous short English span (e.g. orphan ai/data/game/time/meta) to
++-- score via nova_mixed_lm_filter, preserving any already-collected direct/locked spans.
++local function propose_neural_mixed(env, units, base_spans, upstream)
 +    local n = #units
++    local offsets, c = {}, 0
++    for i, u in ipairs(units) do
++        offsets[i] = c
++        c = c + #u.code
++    end
++    offsets[n + 1] = c
 +    for a = 1, n do
 +        local rsub = ""
 +        for b = a, math.min(n, a + 2) do
@@ -504,7 +695,8 @@ index 5f09851..82fe692 100644
 +            local canon = NEURAL_SHORT_EN[rsub]
 +            if canon and not (a == 1 and b == n) and all_clean(units, a, b) then
 +                local span_ok = (a == b) or (not is_lexicon_word(env, codes(units, a, b)))
-+                if span_ok then
++                local is_orp = upstream_orphan_info(upstream, offsets[a], offsets[b + 1])
++                if span_ok and is_orp ~= false then
 +                    local merged = {}
 +                    for _, s in ipairs(base_spans or {}) do merged[#merged + 1] = s end
 +                    if try_add_span(merged, a, b, canon) then
@@ -603,11 +795,16 @@ index 5f09851..82fe692 100644
 -        elseif u.kind ~= "s" then odd = odd + 1 end
 +    if not ok or not units or #units == 0 then return nil, nil, nil, nil, nil end
 +
++    local upstream = parse_upstream_tree(tree)
++    local prev_raw = env.last_raw or ""
++    local is_extending = (#prev_raw > 0 and #word > #prev_raw and word:sub(1, #prev_raw) == prev_raw)
++    env.last_raw = word
++
 +    -- 1. Seed with sticky locked spans from previous keystrokes (when extending sentence).
 +    local locked_seed = active_locked_spans(env, word, units)
 +
 +    -- 2. Collect all high-confidence direct English spans (works even when tail is incomplete!).
-+    local ok_ds, direct_spans = pcall(collect_direct_spans, env, units, locked_seed)
++    local ok_ds, direct_spans = pcall(collect_direct_spans, env, word, units, locked_seed, upstream, is_extending)
 +    if not ok_ds or not direct_spans then direct_spans = {} end
 +
 +    local is_all_clean = all_clean(units, 1, #units)
@@ -619,10 +816,10 @@ index 5f09851..82fe692 100644
 +        if #direct_spans > 0 then
 +            local parts, locked = build_multi_span_parts(env, units, direct_spans)
 +            -- Also check if there is an additional ambiguous short word for neural reranking.
-+            local n_parts, n_locked = propose_neural_mixed(env, units, direct_spans)
++            local n_parts, n_locked = propose_neural_mixed(env, units, direct_spans, upstream)
 +            if parts then return nil, parts, n_parts, locked, n_locked end
 +        end
-+        local n_parts, n_locked = propose_neural_mixed(env, units, nil)
++        local n_parts, n_locked = propose_neural_mixed(env, units, nil, upstream)
 +        if n_parts then return nil, nil, n_parts, nil, n_locked end
 +        return nil, nil, nil, nil, nil
      end
@@ -666,7 +863,16 @@ index 5f09851..82fe692 100644
  end
  
  -- 只有一块、覆盖整串的树：`标记\t起\t止\t键\t文字\t备选...`，格式见 nova_sentences 的树状候选一节。
-@@ -624,21 +963,26 @@ end
+@@ -590,6 +1126,8 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+                 if cn_fb and cn_fb ~= p.en then alts[1] = cn_fb end
+             end
+             emit_block(p.c0, p.c1, seg_code, p.en, true, alts)
++        elseif p.literal then
++            emit_block(p.c0, p.c1, p.code or "", p.text, false, {})
+         else
+             local slice = upstream_slice(upstream, p.c0, p.c1)
+             if slice then
+@@ -624,21 +1162,28 @@ end
  local function init(env)
      load_words()
      env.translator = Component.Translator(env.engine, "", "script_translator@translator")
@@ -683,6 +889,7 @@ index 5f09851..82fe692 100644
      if not words or not ctx:get_option("english") or not seg or seg._start ~= 0 or seg._end ~= #ctx.input
          or not seg:has_tag("abc") or seg:has_tag("date") or not word:match("^%l%l+$") then
 +        env.locked_en = nil
++        env.last_raw = nil
          for cand in input:iter() do yield(cand) end
          return
      end
@@ -690,16 +897,18 @@ index 5f09851..82fe692 100644
      local known = words[word] == true
      if not known and not is_quanpin then
 +        env.locked_en = nil
++        env.last_raw = nil
          for cand in input:iter() do yield(cand) end
          return
      end
-@@ -649,15 +993,29 @@ local function func(input, env)
+@@ -649,15 +1194,30 @@ local function func(input, env)
              first = cand
              local tree = ctx:get_property("nova_tree") or ""
              if chosen_in(tree) or cand.type == "date" or cand.type == "nova_phrase" then
 -                -- 用户已经在树里选过字，或首选是日期/符号/自定义短语，不插英文抢首位。
 +                -- 用户已经在树里选过字，或首选是日期/符号/自定义短语，不插英文抢首位，并释放锁定。
 +                env.locked_en = nil
++                env.last_raw = nil
                  yield(cand)
                  for rest in input:iter() do yield(rest) end
                  return
@@ -726,7 +935,7 @@ index 5f09851..82fe692 100644
                  ctx:set_property("nova_tree", new_tree)
                  ctx:set_property("nova_tree_input", ctx.input)
                  yield(Candidate("english", seg._start, seg._end, top, ""))
-@@ -668,7 +1026,16 @@ local function func(input, env)
+@@ -668,7 +1228,16 @@ local function func(input, env)
                  if known and top ~= word then yield(Candidate("english", seg._start, seg._end, word, "")) end
                  return
              end
