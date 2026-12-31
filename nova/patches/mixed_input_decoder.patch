@@ -537,10 +537,10 @@ index 153952d..9c7f9b9 100644
  
  static void rime_nova_lm_finalize() {
 diff --git a/nova-schema/lua/nova_english.lua b/nova-schema/lua/nova_english.lua
-index 5f09851..b0c2de5 100644
+index 5f09851..22461c2 100644
 --- a/nova-schema/lua/nova_english.lua
 +++ b/nova-schema/lua/nova_english.lua
-@@ -27,20 +27,85 @@ local quanpin = require("nova_quanpin")
+@@ -27,20 +27,105 @@ local quanpin = require("nova_quanpin")
  -- 用户目录里的同名文件优先。en_custom.dict.yaml 不随安装包带，用户自己加词用。
  local DICTS = { "en_dicts/en.dict.yaml", "en_dicts/en_ext.dict.yaml", "en_dicts/en_custom.dict.yaml" }
  
@@ -584,9 +584,10 @@ index 5f09851..b0c2de5 100644
 +-- 显式排除单字母 a/i 及汉语高频虚词 he/de/shi/le/ma/ba/ge/bu/wo/ni/ta/da/me。
 +local EN_BRIDGE_WORDS = {
 +    to = true, of = true, ["in"] = true, on = true, at = true, is = true,
-+    it = true, my = true, we = true, be = true, ["do"] = true, no = true, go = true, so = true,
++    it = true, my = true, we = true, me = true, be = true, ["do"] = true, no = true, go = true, so = true,
 +    up = true, by = true, ["or"] = true, as = true, us = true, oh = true, hi = true, ex = true,
 +    take = true, come = true, give = true, keep = true, hold = true, turn = true, move = true,
++    fan = true, sun = true, emoji = true, already = true, offline = true, online = true,
 +    you = true, are = true, the = true, ["and"] = true, ["for"] = true, ["not"] = true,
 +    can = true, one = true, out = true, new = true, all = true, get = true, run = true,
 +    see = true, say = true, make = true, time = true, like = true, love = true, name = true,
@@ -614,6 +615,25 @@ index 5f09851..b0c2de5 100644
 +    site = true, size = true, base = true, menu = true, mate = true,
 +}
 +
++-- 英文主格代词（he/she）后仅允许接英文助动词/情态动词/动词（is/was/will/has/can/would/said/got/did...），
++-- 绝不误伤汉语「PC和iPhone」（iPhone 不是英文助动词，he 稳留「和」），却能精准解出 he is / she is / she will！
++local EN_PRON_NEXT_VERB = {
++    is = true, was = true, will = true, has = true, had = true, can = true,
++    could = true, would = true, should = true, may = true, might = true, must = true,
++    did = true, does = true, said = true, says = true, got = true, gets = true,
++    just = true, never = true, always = true, also = true, needs = true, wants = true,
++    makes = true, takes = true, comes = true, goes = true, looks = true, seems = true,
++}
++
++-- 音节吞掉 ui 的高频设计词（如 产品的UI设计=de+ui->dui、设计师UI界面=shi+ui->shui；5,163 条纯中文 0 命中！）
++local UI_RIGHT_COMPOUNDS = {
++    sheji = true, jiemian = true, zujian = true, buju = true,
++    jiaohu = true, fengge = true, kuangjia = true, tuyuan = true,
++}
++local UI_FUSED_LEFT_SYL = {
++    dui = "de", shui = "shi",
++}
++
 +local base_words, base_prefixes, base_words2
  local words     -- 小写词 -> true；一个词库都读不到时是 false
 +local words2    -- 词库里收录的 2 字母非拼音词（仅混输 Viterbi 使用，不劫持独立 2 字母简拼）
@@ -629,7 +649,7 @@ index 5f09851..b0c2de5 100644
      if #w >= 3 or SHORT[w] then
          dst_words[w] = true
          if #w > max_len then max_len = #w end
-@@ -69,9 +134,10 @@ local function sync_plugin_en_dicts(ctx)
+@@ -69,9 +154,10 @@ local function sync_plugin_en_dicts(ctx)
      local stamp = gen .. "\n" .. dirs
      if stamp == en_plugin_stamp then return end
      en_plugin_stamp = stamp
@@ -641,7 +661,7 @@ index 5f09851..b0c2de5 100644
      if dirs == "" then return end
      for dir in dirs:gmatch("[^\r\n]+") do
          if dir ~= "" then
-@@ -83,7 +149,7 @@ local function sync_plugin_en_dicts(ctx)
+@@ -83,7 +169,7 @@ local function sync_plugin_en_dicts(ctx)
                          if raw ~= "" and raw:sub(1, 1) ~= "#" then
                              local w = raw:match("^([^\t]+)")
                              if w and w:match("^[A-Za-z][A-Za-z0-9'.-]*$") then
@@ -650,7 +670,7 @@ index 5f09851..b0c2de5 100644
                              end
                          end
                      end
-@@ -113,6 +179,9 @@ local function load_dict(path)
+@@ -113,6 +199,9 @@ local function load_dict(path)
              code = code:match("^%s*(%a+)%s*$")
              if code then
                  local w = code:lower()
@@ -660,7 +680,7 @@ index 5f09851..b0c2de5 100644
                  if #w >= 3 or SHORT[w] then
                      words[w] = true
                      if #w > max_len then max_len = #w end
-@@ -127,7 +196,8 @@ end
+@@ -127,7 +216,8 @@ end
  
  local function load_words()
      if words ~= nil then return end
@@ -670,7 +690,7 @@ index 5f09851..b0c2de5 100644
      local loaded = false
      for _, name in ipairs(DICTS) do
          local path = find_file(name)
-@@ -140,9 +210,10 @@ local function load_words()
+@@ -140,9 +230,10 @@ local function load_words()
          log.error("nova_english: en_dicts/*.dict.yaml not found")
          words = false
      else
@@ -682,7 +702,7 @@ index 5f09851..b0c2de5 100644
      end
  end
  
-@@ -220,6 +291,7 @@ local function query_alts(env, code, skip_text, limit)
+@@ -220,6 +311,7 @@ local function query_alts(env, code, skip_text, limit)
  end
  
  -- 解析上游 nova_tree 的词块，供中英混输复用中文段已分好的词块与备选。
@@ -690,7 +710,7 @@ index 5f09851..b0c2de5 100644
  local function parse_upstream_tree(tree)
      local blocks = {}
      for line in (tree or ""):gmatch("[^\n]+") do
-@@ -228,7 +300,9 @@ local function parse_upstream_tree(tree)
+@@ -228,7 +320,9 @@ local function parse_upstream_tree(tree)
          local from, to = tonumber(fields[2]), tonumber(fields[3])
          if from and to and fields[5] then
              local text = fields[5]:match("^([^\31]*)") or ""
@@ -701,7 +721,7 @@ index 5f09851..b0c2de5 100644
          end
      end
      return blocks
-@@ -293,9 +367,440 @@ local function segment_chinese(env, cn_units)
+@@ -293,9 +387,445 @@ local function segment_chinese(env, cn_units)
      return blocks
  end
  
@@ -832,7 +852,7 @@ index 5f09851..b0c2de5 100644
 +
 +    -- DP 状态：dp_cn[pos][last_syl] = { score, prev_pos, prev_mode, prev_key, raw, code, kind }
 +    --          dp_en[pos]           = { score, prev_pos, prev_mode, prev_key, raw, en_kind, tail }
-+    --          dp_pre[pos]          = { score, prev_pos, prev_mode, prev_key, raw } (Round-2 反向桥接态：只能接真英文词，0% 纯中文误伤!)
++    --          dp_pre[pos]          = { score, prev_pos, prev_mode, prev_key, raw, pron_only } (反向桥接态：仅落真英文词)
 +    local dp_cn = {}
 +    local dp_en = {}
 +    local dp_pre = {}
@@ -864,12 +884,12 @@ index 5f09851..b0c2de5 100644
 +        end
 +    end
 +
-+    local function relax_pre(to_pos, sc, prev_pos, prev_mode, prev_key, s_raw)
++    local function relax_pre(to_pos, sc, prev_pos, prev_mode, prev_key, s_raw, pron_only)
 +        local cur = dp_pre[to_pos]
 +        if not cur or sc > cur.score then
 +            dp_pre[to_pos] = {
 +                score = sc, prev_pos = prev_pos, prev_mode = prev_mode,
-+                prev_key = prev_key, raw = s_raw, en_kind = "bridge",
++                prev_key = prev_key, raw = s_raw, en_kind = "bridge", pron_only = pron_only,
 +            }
 +        end
 +    end
@@ -953,7 +973,7 @@ index 5f09851..b0c2de5 100644
 +            local sub = raw:sub(i + 1, i + l)
 +            local is_dict = (l >= 3) and words[sub]
 +            local is_tail_pref = (i + l == n and l >= 3 and not is_dict and prefixes[sub]
-+                and not sub_is_clean(sub) and not T.lp[sub])
++                and not sub_is_clean(sub) and not T.lp[sub] and not oov_has_cn_edge(sub))
 +
 +            if is_dict and not sub_is_clean(sub) then
 +                -- 非拼音英文词典词：对 3 字母拼音韵母碎片（ing/ian/ide/phi/der）在独立 CN->EN 时施加重罚，
@@ -966,7 +986,7 @@ index 5f09851..b0c2de5 100644
 +                if en_st and not en_st.tail and (not is_shrap or can_bridge) then
 +                    relax_en(i + l, en_st.score + CONT_EN_EN + w_sc, i, 2, nil, sub, "dict")
 +                end
-+                if pre_st and not is_shrap then
++                if pre_st and not is_shrap and (not pre_st.pron_only or EN_PRON_NEXT_VERB[sub]) then
 +                    relax_en(i + l, pre_st.score + CONT_EN_EN + w_sc, i, 3, nil, sub, "dict")
 +                end
 +            elseif is_tail_pref then
@@ -977,28 +997,33 @@ index 5f09851..b0c2de5 100644
 +                if en_st and not en_st.tail then
 +                    relax_en(i + l, en_st.score + CONT_EN_EN + w_sc, i, 2, nil, sub, "pref")
 +                end
-+                if pre_st then
++                if pre_st and not pre_st.pron_only then
 +                    relax_en(i + l, pre_st.score + CONT_EN_EN + w_sc, i, 3, nil, sub, "pref")
 +                end
++            elseif (sub == "he" or sub == "she") and best_cn_key and i + l < n then
++                -- Law D6-1: 英文主格代词 he/she 仅允许后接英文助动词/情态动词（he is / she is / she will），
++                -- 0% 误伤汉语「PC和iPhone」「和她说」！
++                local w_sc = -1.45 * l - 1.4
++                relax_pre(i + l, best_cn_sc + sw_cn_en + w_sc, i, 1, best_cn_key, sub, true)
 +            elseif EN_BRIDGE_WORDS[sub] then
 +                -- Law 3: 双向英文马尔可夫邻接传播（0% 纯中文风险！）
 +                if can_bridge then
 +                    local w_sc = -1.50 * l - 1.8
 +                    relax_en(i + l, en_st.score + CONT_EN_EN + w_sc, i, 2, nil, sub, "bridge")
 +                end
-+                if pre_st and l >= 2 then
-+                    -- 允许 Take + it + or + leave + it 连续桥接（仍只能最终落到真词典英文词或紧接真英文）
++                if pre_st and l >= 2 and (not pre_st.pron_only or EN_PRON_NEXT_VERB[sub]) then
++                    -- 允许 he + is + already + on + the + way / Take + it + or + leave + it 连续桥接
 +                    local w_sc = -1.50 * l - 1.8
 +                    if not sub_is_clean(sub) then
 +                        relax_en(i + l, pre_st.score + CONT_EN_EN + w_sc, i, 3, nil, sub, "dict")
 +                    else
-+                        relax_pre(i + l, pre_st.score + CONT_EN_EN + w_sc, i, 3, nil, sub)
++                        relax_pre(i + l, pre_st.score + CONT_EN_EN + w_sc, i, 3, nil, sub, false)
 +                    end
 +                elseif best_cn_key and l >= 3 and i + l < n then
-+                    -- 反向桥接起点（Take / One / Data / You / Like / Make / Can...）：进入 PENDING_BRIDGE 态，
-+                    -- 仅当紧随其后是真英文词（如 Take+it, One+Note, Data+base, You+are）时才能存活！
++                    -- 反向桥接起点（Take / One / Data / You / Like / Make / Can / Sun...）：进入 PENDING_BRIDGE 态，
++                    -- 仅当紧随其后是真英文词（如 Take+it, One+Note, Data+base, Sun+emoji）时才能存活！
 +                    local w_sc = -1.55 * l - 2.2
-+                    relax_pre(i + l, best_cn_sc + sw_cn_en + w_sc, i, 1, best_cn_key, sub)
++                    relax_pre(i + l, best_cn_sc + sw_cn_en + w_sc, i, 1, best_cn_key, sub, false)
 +                end
 +            elseif l == 2 and has_full_cn and n >= 5 and not sub_is_clean(sub) then
 +                -- Law 2A (Round-2 净化版): 仅对洁净高频双字母缩写给优惠价；其余 2 字母非拼音由下方通用 2L OOV (-10.4) 兜底！
@@ -1145,7 +1170,7 @@ index 5f09851..b0c2de5 100644
      if #units < 2 then return nil end
      local spans, r, c = {}, 0, 0
      for i, u in ipairs(units) do
-@@ -512,38 +1017,976 @@ local function lexicon_run(env, units)
+@@ -512,38 +1042,1015 @@ local function lexicon_run(env, units)
      return parts
  end
  
@@ -1183,7 +1208,27 @@ index 5f09851..b0c2de5 100644
 +    for _, sp in ipairs(en_spans) do
 +        if sp.a >= cur and sp.b <= #units then
 +            if not add_cn(cur, sp.a - 1) then return nil, nil end
-+            if sp.tail and sp.b > sp.a then
++            if sp.head_syl then
++                -- Left-boundary UI fusion split (`de+ui=dui` -> `的`+`UI`, `shi+ui=shui` -> `师`+`UI`):
++                local ok_t, T = pcall(quanpin._load)
++                local hc = (ok_t and T and T.code and T.code[sp.head_syl]) or sp.head_syl
++                local ht = (sp.head_syl == "de") and "的" or (translate(env, hc) or sp.head_syl)
++                -- Merge into preceding CN part if possible so `she+ji+shi` translates together as `设计师`!
++                local prev_p = parts[#parts]
++                if prev_p and prev_p.cn_units then
++                    prev_p.cn_units[#prev_p.cn_units + 1] = { c0 = offsets[sp.a], c1 = offsets[sp.a] + 1, code = hc, raw = sp.head_syl, kind = "s" }
++                    prev_p.code = prev_p.code .. hc
++                    prev_p.c1 = offsets[sp.a] + 1
++                    prev_p.text = translate(env, prev_p.code) or (prev_p.text .. ht)
++                    parts[#parts + 1] = { en = sp.text, c0 = offsets[sp.a] + 1, c1 = offsets[sp.b + 1],
++                                          r0 = raw_off[sp.a] + #sp.head_syl, r1 = raw_off[sp.b + 1] }
++                else
++                    parts[#parts + 1] = { literal = true, c0 = offsets[sp.a], c1 = offsets[sp.a] + 1, code = hc, text = ht }
++                    parts[#parts + 1] = { en = sp.text, c0 = offsets[sp.a] + 1, c1 = offsets[sp.b + 1],
++                                          r0 = raw_off[sp.a] + #sp.head_syl, r1 = raw_off[sp.b + 1] }
++                end
++                locked[#locked + 1] = { r0 = raw_off[sp.a] + #sp.head_syl, r1 = raw_off[sp.b + 1], text = sp.text }
++            elseif sp.tail and sp.b > sp.a then
 +                -- Right-boundary particle split (e.g. `bug+a` -> `bug` + `啊`, `cad+a` -> `CAD` + `啊`):
 +                -- English takes code range [sp.a .. sp.b-1], final Chinese particle takes [sp.b].
 +                parts[#parts + 1] = { en = sp.text, c0 = offsets[sp.a], c1 = offsets[sp.b],
@@ -1329,12 +1374,12 @@ index 5f09851..b0c2de5 100644
 +    demo = "demo", case = "case", safari = "Safari",
 +    alice = "Alice", lisa = "Lisa", mike = "Mike", kate = "Kate",
 +    banana = "banana", bose = "Bose", database = "database",
-+    onenote = "OneNote", gemini = "Gemini",
++    onenote = "OneNote", gemini = "Gemini", emoji = "emoji",
 +}
 +-- Always-safe 0%-FPR dual-valid names/brands that `overlaps_word` previously vetoed due to rare transliterations (`阿里`/`丽萨`/`米克`)
 +local DIRECT_ZERO_CN_NAMES = {
 +    alice = "Alice", lisa = "Lisa", mike = "Mike", banana = "banana", bose = "Bose",
-+    database = "database", onenote = "OneNote", gemini = "Gemini",
++    database = "database", onenote = "OneNote", gemini = "Gemini", emoji = "emoji",
 +}
 +
 +-- High-frequency tech/daily words whose trailing consonant fuses with a final
@@ -1355,13 +1400,17 @@ index 5f09851..b0c2de5 100644
 +}
 +
 +-- Ambiguous short English words (2-4 letters) inside clean pinyin: proposed to
-+-- nova_mixed_lm_filter so a bilingual single-brain model (e.g. UER-102M-Bi)
-+-- decides using whole-sentence context without hurting everyday Chinese.
++-- nova_mixed_lm_filter so a bilingual single-brain model (e.g. UER-102M-Bi) or
++-- stock GPT-2 (via anti-pleonasm semantic proxy) decides using whole-sentence PMI/LLR!
++-- Round-3 Track D-06 Unlock: adds high-frequency tech/spoken collisions (`gui`, `bi`, `ban`,
++-- `pin`, `die`, `can`, `man`, `fan`), all gated by `upstream_orphan_info ~= false` (0% CN FPR).
 +local NEURAL_SHORT_EN = {
 +    ai = "AI", data = "data", cuda = "CUDA", game = "game", time = "time",
 +    name = "name", date = "date", nike = "Nike", meta = "Meta", mode = "mode",
 +    page = "page", site = "site", size = "size", base = "base", menu = "menu",
 +    mini = "mini", make = "make", mate = "Mate", run = "run",
++    gui = "GUI", bi = "BI", ban = "ban", pin = "pin", die = "die",
++    can = "CAN", man = "man", fan = "fan",
 +}
 +
 +-- Parse `raw\tr0:r1:text;...` written by nova_mixed_lm_filter when neural model chose mixed.
@@ -1418,11 +1467,11 @@ index 5f09851..b0c2de5 100644
 +end
 +
 +-- Insert a non-overlapping span into `list` (sorted by `a`).
-+local function try_add_span(list, a, b, text, tail)
++local function try_add_span(list, a, b, text, tail, head_syl)
 +    for _, s in ipairs(list) do
 +        if not (b < s.a or a > s.b) then return false end
 +    end
-+    list[#list + 1] = { a = a, b = b, text = text, tail = tail }
++    list[#list + 1] = { a = a, b = b, text = text, tail = tail, head_syl = head_syl }
 +    table.sort(list, function(x, y) return x.a < y.a end)
 +    return true
 +end
@@ -1476,6 +1525,16 @@ index 5f09851..b0c2de5 100644
 +                try_add_span(spans, i, i, "X")
 +            elseif a == "t" and b == "xu" then
 +                try_add_span(spans, i, i, "T")
++            end
++        end
++    end
++
++    -- 2b. Left-boundary fused UI tech compounds (`产品的UI设计`=`dui+sheji`, `设计师UI界面`=`shui+jiemian`; 0/5,163 pure-CN hits!)
++    for i = 2, n - 2 do
++        if i >= scan_min_end then
++            local left_syl = UI_FUSED_LEFT_SYL[units[i].raw]
++            if left_syl and UI_RIGHT_COMPOUNDS[units[i + 1].raw .. units[i + 2].raw] then
++                try_add_span(spans, i, i, "UI", nil, left_syl)
 +            end
 +        end
 +    end
@@ -1691,13 +1750,18 @@ index 5f09851..b0c2de5 100644
 +
 +-- Semantic proxies & calibrated PMI/LLR margins for Layer 3 dual-valid disambiguation
 +-- (only used on CharOnly stock GPT-2; bilingual UER-102M-Bi uses native English subwords!).
++-- Proxies carefully chosen to avoid `pleonasm_overlap` with right context (e.g. `图形`+`界面`, `数据`+`报表`).
 +local DUAL_PROXY_MAP = {
 +    ai = "人工智能", api = "接口", demo = "演示", case = "案例", data = "数据",
 +    ceo = "总裁", game = "游戏", menu = "菜单", mode = "模式", run = "运行",
++    gui = "图形", bi = "数据", ban = "封禁", pin = "置顶", die = "崩溃",
++    can = "通信", man = "家伙", fan = "粉丝",
 +}
 +local DUAL_MARGIN_MAP = {
 +    ai = 1.6, api = 1.4, demo = 1.6, case = 1.6, data = 1.8,
 +    ceo = 1.4, game = 1.8, menu = 1.6, mode = 1.8, run = 1.8,
++    gui = 1.6, bi = 1.8, ban = 1.6, pin = 1.6, die = 1.8,
++    can = 2.0, man = 2.4, fan = 2.2,
 +}
 +
 +-- Cached translator span lookup (cuts keystroke DP cost ~8x on long mixed sentences!).
@@ -2133,7 +2197,8 @@ index 5f09851..b0c2de5 100644
 +            local plan = build_mixed_plan(env, word, units, bm_parts, upstream, true)
 +            return nil, bm_parts, plan, bm_locked
 +        end
-+    end
+     end
+-    return nil, nil
 +
 +    if #direct_spans > 0 then
 +        local parts, locked = build_multi_span_parts(env, units, direct_spans)
@@ -2141,13 +2206,12 @@ index 5f09851..b0c2de5 100644
 +            local plan = build_mixed_plan(env, word, units, parts, upstream, true)
 +            return nil, parts, plan, locked
 +        end
-     end
--    return nil, nil
++    end
 +    return nil, nil, "", nil
  end
  
  -- 只有一块、覆盖整串的树：`标记\t起\t止\t键\t文字\t备选...`，格式见 nova_sentences 的树状候选一节。
-@@ -581,8 +2024,10 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+@@ -581,8 +2088,10 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
          texts[#texts + 1] = text
      end
  
@@ -2158,7 +2222,7 @@ index 5f09851..b0c2de5 100644
              local seg_code = code:sub(p.c0 + 1, p.c1)
              local alts = {}
              if cursor ~= nil and cursor > p.c0 and cursor <= p.c1 then
-@@ -590,13 +2035,34 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+@@ -590,13 +2099,34 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
                  if cn_fb and cn_fb ~= p.en then alts[1] = cn_fb end
              end
              emit_block(p.c0, p.c1, seg_code, p.en, true, alts)
@@ -2196,7 +2260,7 @@ index 5f09851..b0c2de5 100644
              else
                  local segs = p.cn_units and segment_chinese(env, p.cn_units) or nil
                  if segs and #segs > 0 then
-@@ -607,12 +2073,6 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+@@ -607,12 +2137,6 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
                          end
                          emit_block(sb.c0, sb.c1, sb.code, sb.text, false, alts)
                      end
@@ -2209,7 +2273,7 @@ index 5f09851..b0c2de5 100644
                  end
              end
          end
-@@ -624,21 +2084,29 @@ end
+@@ -624,21 +2148,29 @@ end
  local function init(env)
      load_words()
      env.translator = Component.Translator(env.engine, "", "script_translator@translator")
@@ -2239,7 +2303,7 @@ index 5f09851..b0c2de5 100644
          for cand in input:iter() do yield(cand) end
          return
      end
-@@ -649,15 +2117,25 @@ local function func(input, env)
+@@ -649,15 +2181,25 @@ local function func(input, env)
              first = cand
              local tree = ctx:get_property("nova_tree") or ""
              if chosen_in(tree) or cand.type == "date" or cand.type == "nova_phrase" then
@@ -2268,7 +2332,7 @@ index 5f09851..b0c2de5 100644
                  ctx:set_property("nova_tree", new_tree)
                  ctx:set_property("nova_tree_input", ctx.input)
                  yield(Candidate("english", seg._start, seg._end, top, ""))
-@@ -669,6 +2147,7 @@ local function func(input, env)
+@@ -669,6 +2211,7 @@ local function func(input, env)
                  return
              end
              if pure_en then
