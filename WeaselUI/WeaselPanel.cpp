@@ -522,7 +522,13 @@ bool WeaselPanel::_ResizeWindowTo(const CSize& size) {
 
 void WeaselPanel::_CreateLayout() {
   the<Layout> layout;
-  if (m_style.layout_type == UIStyle::LAYOUT_VERTICAL_TEXT ||
+  const bool classic_horiz = _GetUiRules().ui_classic_bar &&
+                             m_style.layout_type != UIStyle::LAYOUT_VERTICAL_TEXT &&
+                             m_style.layout_type != UIStyle::LAYOUT_VERTICAL_TEXT_FULLSCREEN;
+  if (classic_horiz) {
+    layout =
+        std::make_unique<HorizontalLayout>(m_style, m_ctx, m_status, m_pD2D);
+  } else if (m_style.layout_type == UIStyle::LAYOUT_VERTICAL_TEXT ||
       m_style.layout_type == UIStyle::LAYOUT_VERTICAL_TEXT_FULLSCREEN) {
     layout =
         std::make_unique<VHorizontalLayout>(m_style, m_ctx, m_status, m_pD2D);
@@ -651,7 +657,18 @@ void WeaselPanel::Refresh() {
   RedrawWindow();
 }
 
+const nova::AppRulesConfig& WeaselPanel::_GetUiRules() const {
+  const ULONGLONG now = ::GetTickCount64();
+  if (m_ui_rules_tick == 0 || (now - m_ui_rules_tick) >= 3000) {
+    m_ui_rules = nova::LoadAppRulesConfig(false);
+    m_ui_rules_tick = now ? now : 1;
+  }
+  return m_ui_rules;
+}
+
 bool WeaselPanel::_NovaWanted() const {
+  if (_GetUiRules().ui_classic_bar)
+    return false;
   return !m_preview_mode && m_ctx.nova.on && m_status.composing &&
          m_ctx.aux.empty() && (!m_ctx.preedit.empty() || !m_ctx.cinfo.empty());
 }
@@ -702,7 +719,14 @@ void WeaselPanel::_RefreshNova() {
     const bool fits_below =
         below + (int)std::ceil(NovaRenderer::FullHeight(style) * scale) <=
         work.bottom;
-    m_nova_upward = lower_part || !fits_below;
+    const auto pos_pref = _GetUiRules().ui_popup_position;
+    if (pos_pref == nova::PopupPosition::kBelow) {
+      m_nova_upward = !fits_below;
+    } else if (pos_pref == nova::PopupPosition::kAbove) {
+      m_nova_upward = true;
+    } else {
+      m_nova_upward = lower_part || !fits_below;
+    }
     // Some apps report an empty caret rect first: do not lock the position.
     const bool have_pos = !(m_inputPos.left == 0 && m_inputPos.top == 0 &&
                             m_inputPos.right == 0 && m_inputPos.bottom <= 6);
@@ -1628,8 +1652,14 @@ void WeaselPanel::_Reposition(bool adj) {
     x = rcWorkArea.right;
   if (x < rcWorkArea.left)
     x = rcWorkArea.left;
-  if (y > rcWorkArea.bottom || m_sticky) {
-    if (!m_sticky)
+  const auto pos_pref = _GetUiRules().ui_popup_position;
+  if (pos_pref == nova::PopupPosition::kBelow && y <= rcWorkArea.bottom) {
+    m_sticky = false;
+  }
+  const bool want_above = (pos_pref == nova::PopupPosition::kAbove) ||
+                          (y > rcWorkArea.bottom) || m_sticky;
+  if (want_above) {
+    if (!m_sticky && pos_pref != nova::PopupPosition::kBelow)
       m_sticky = true;
     y = m_inputPos.top - height - 6;
     if (DPI_SCALE(m_style.shadow_radius) &&

@@ -288,9 +288,9 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
       // 普通候选列表，看不到 Nova 词块树）：
       // 纯数字键直接按当前页列表选词，避免被 nova_tree_keys
       // 吞掉（nova-windows#13）。
-      if (_cand->IsUILess() && _status.composing &&
-          ke.mask == ibus::NULL_MASK && ke.keycode >= '1' &&
-          ke.keycode <= '9') {
+      if ((_cand->IsUILess() || _appRules.ui_classic_bar) &&
+          _status.composing && ke.mask == ibus::NULL_MASK &&
+          ke.keycode >= '1' && ke.keycode <= '9') {
         const size_t cand_count = _cand->CandidateCount();
         const size_t idx = static_cast<size_t>(ke.keycode - '1');
         if (idx < cand_count) {

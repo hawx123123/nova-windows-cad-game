@@ -3,6 +3,7 @@
 #include "Layout.h"
 #include "d2d.h"
 #include "NovaRenderer.h"
+#include <NovaAppProfile.h>
 #include <WeaselUtility.h>
 
 namespace weasel {
@@ -136,6 +137,9 @@ class WeaselPanel {
   UICallbackFunc& m_uiCallback;
   NovaActionFunc& m_novaCallback;
   NovaRenderer m_nova;
+  const nova::AppRulesConfig& _GetUiRules() const;
+  mutable nova::AppRulesConfig m_ui_rules;
+  mutable ULONGLONG m_ui_rules_tick = 0;
   bool m_nova_active = false;
   bool m_nova_anchored = false;
   bool m_nova_upward = false;

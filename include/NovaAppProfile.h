@@ -41,6 +41,12 @@ enum class GameChatGate : int {
   kEnterYTU = 3,
 };
 
+enum class PopupPosition : int {
+  kBelow = 0,  // Always prefer below caret; flip above only if clipped
+  kAuto = 1,   // Nova upstream behavior (flips above in lower 1/3 of screen)
+  kAbove = 2,  // Always prefer above caret
+};
+
 struct AppRulesConfig {
   bool cad_enabled = true;
   CadMode cad_mode = CadMode::kSmart;
@@ -51,6 +57,9 @@ struct AppRulesConfig {
   bool game_force_overlay = true;
   int game_anchor_bottom_pct = 12;
   bool game_always_safe_anchor = false;
+
+  PopupPosition ui_popup_position = PopupPosition::kBelow;
+  bool ui_classic_bar = true;
 
   std::vector<std::string> extra_cad_exes;
   std::vector<std::string> extra_cad_commands;
@@ -333,7 +342,16 @@ inline void EnsureDefaultConfigFile(const std::wstring& path) {
       "; Set to 1 if a game reports jumping caret coordinates and you prefer fixed bottom-center\r\n"
       "always_safe_anchor=0\r\n"
       "; Extra game exe names (comma-separated)\r\n"
-      "extra_exes=\r\n";
+      "extra_exes=\r\n"
+      "\r\n"
+      "[ui]\r\n"
+      "; popup_position: below = prefer below caret (default, never covers text above)\r\n"
+      ";                 auto  = Nova default (flips above in lower 1/3 of screen)\r\n"
+      ";                 above = prefer above caret\r\n"
+      "popup_position=below\r\n"
+      "; classic_bar: 1 = traditional continuous horizontal candidate bar (Google/Sogou style, default)\r\n"
+      ";              0 = Nova segmented word-block tree view\r\n"
+      "classic_bar=1\r\n";
   DWORD written = 0;
   ::WriteFile(hf, kDefaultIni, static_cast<DWORD>(sizeof(kDefaultIni) - 1),
               &written, nullptr);
@@ -436,6 +454,17 @@ inline AppRulesConfig LoadAppRulesConfig(bool allow_create = false) {
         cfg.game_always_safe_anchor = bool_val;
       else if (key == "extra_exes")
         cfg.extra_game_exes = detail::SplitCsvLower(val);
+    } else if (section == "ui") {
+      if (key == "popup_position") {
+        if (val_low == "auto")
+          cfg.ui_popup_position = PopupPosition::kAuto;
+        else if (val_low == "above" || val_low == "top")
+          cfg.ui_popup_position = PopupPosition::kAbove;
+        else
+          cfg.ui_popup_position = PopupPosition::kBelow;
+      } else if (key == "classic_bar") {
+        cfg.ui_classic_bar = bool_val;
+      }
     }
   }
   return cfg;
