@@ -60,6 +60,9 @@ int main() {
   assert(nova::ShouldCadSpaceSendRaw("T20", nova::CadMode::kSmart, cfg));
   // >=3-letter Chinese pinyin & shuangpin -> Space commits Chinese directly!
   assert(!nova::ShouldCadSpaceSendRaw("men", nova::CadMode::kSmart, cfg));
+  assert(!nova::ShouldCadSpaceSendRaw("ren", nova::CadMode::kSmart, cfg));
+  assert(!nova::ShouldCadSpaceSendRaw("she", nova::CadMode::kSmart, cfg));
+  assert(!nova::ShouldCadSpaceSendRaw("lin", nova::CadMode::kSmart, cfg));
   assert(!nova::ShouldCadSpaceSendRaw("qiang", nova::CadMode::kSmart, cfg));
   assert(!nova::ShouldCadSpaceSendRaw("biaogao", nova::CadMode::kSmart, cfg));
   assert(!nova::ShouldCadSpaceSendRaw("zhongxinxian", nova::CadMode::kSmart,

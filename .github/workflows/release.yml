@@ -94,14 +94,13 @@ jobs:
           if errorlevel 1 exit /b 1
 
       - name: Run CAD & Game app profile C++ unit tests
-        shell: cmd
+        shell: pwsh
         run: |
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
-          call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" x64
-          cl /nologo /std:c++17 /EHsc /W3 /I"%NOVA_ROOT%\nova-windows\include" "%NOVA_ROOT%\nova-windows\nova\tests\app_profile_test.cpp" /Fe:"%TEMP%\app_profile_test.exe"
-          if errorlevel 1 exit /b 1
-          "%TEMP%\app_profile_test.exe"
-          if errorlevel 1 exit /b 1
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsDir = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $cmd = "`"$vsDir\VC\Auxiliary\Build\vcvarsall.bat`" x64 && cl /nologo /std:c++17 /EHsc /W3 /I`"$env:NOVA_ROOT\nova-windows\include`" `"$env:NOVA_ROOT\nova-windows\nova\tests\app_profile_test.cpp`" /Fe:`"$env:TEMP\app_profile_test.exe`" && `"$env:TEMP\app_profile_test.exe`""
+          cmd /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage signable binaries
         shell: pwsh
