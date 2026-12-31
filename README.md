@@ -1,4 +1,4 @@
-> **Fork 说明（[@hawx123123](https://github.com/hawx123123)）**：本仓库为 `nova-ime/nova-windows` 的 CAD/游戏增强与无空格中英混输联合词格算法改造版（`v1.0.8.1`）。完整技术论文、消融实验与 4 张高清图表见 [**`docs/paper/`**](docs/paper/README.md)（纯中文零退化 `81.0% / 0 误报`，中英混输 Track D `36.49% → 65.20%`）。
+> **Fork 说明（[@hawx123123](https://github.com/hawx123123)）**：本仓库为 `nova-ime/nova-windows` 的 CAD/游戏增强与无空格中英混输联合词格算法改造版（`v1.0.8.1`）。完整技术论文、消融实验与 4 张高清图表见 [**`docs/paper/`**](docs/paper/README.md) | 预印本永久 DOI：[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25835510.svg)](https://doi.org/10.5281/zenodo.25835510)（纯中文零退化 `81.0% / 0 误报`，中英混输 Track D `36.49% → 65.20%`）。
 
 <img src="https://raw.githubusercontent.com/nova-ime/nova-macos/nova/resources/brand/xingyu-512.png" width="96" alt="星语">
 

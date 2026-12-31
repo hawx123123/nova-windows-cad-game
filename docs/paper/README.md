@@ -1,7 +1,10 @@
 # Technical Report & Paper: Unspaced Continuous Chinese-English Mixed IME Decoding
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25835510.svg)](https://doi.org/10.5281/zenodo.25835510)
+
 > **Author**: [@hawx123123](https://github.com/hawx123123)  
 > **Contact**: `165317423@qq.com`  
+> **Permanent Zenodo DOI**: [`10.5281/zenodo.25835510`](https://doi.org/10.5281/zenodo.25835510) ([Record](https://zenodo.org/records/25835510))  
 > **Reference Implementation**: [`nova-windows-cad-game`](https://github.com/hawx123123/nova-windows-cad-game) (`commit e0f217d`)  
 > **Date**: 2026-12-31 (Preprint V1.0)
 
