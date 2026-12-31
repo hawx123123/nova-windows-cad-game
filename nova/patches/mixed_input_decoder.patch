@@ -96,18 +96,35 @@ index 9b872df..a015a9e 100644
    bool add_space_prefix_ = true;
    std::vector<float> scores_;
 diff --git a/nova-lm/nova_lm.cc b/nova-lm/nova_lm.cc
-index 153952d..a4df8d2 100644
+index 153952d..9c7f9b9 100644
 --- a/nova-lm/nova_lm.cc
 +++ b/nova-lm/nova_lm.cc
-@@ -5662,10 +5662,159 @@ class NovaLmFilter : public rime::Filter {
+@@ -1384,6 +1384,9 @@ class NovaLmFilter : public rime::Filter {
+     if (!surr.empty()) {
+       ctx->set_property("nova_lm_surrounding", "");
+       const bool left_truncated = surr[0] == '\x1e';
++      // Preserve a non-cleared copy for downstream NovaMixedLmFilter (Plan A).
++      ctx->set_property("nova_mixed_surr",
++                        surr == "-" ? "" : (left_truncated ? surr.substr(1) : surr));
+       u32string raw = surr == "-" ? u32string() : decode(left_truncated ? surr.substr(1) : surr);
+       surrounding_new_sentence_ = ends_with_sentence_break(raw);
+       u32string norm_h = context_helpers::normalize_history(raw);
+@@ -5662,10 +5665,426 @@ class NovaLmFilter : public rime::Filter {
    size_t last_out_blocks_ = 0;
  };
  
-+// NovaMixedLmFilter: lightweight single-brain bilingual reranker that runs
-+// right after lua_filter@*nova_english. Shares the exact same already-loaded
-+// g_model (zero extra RAM, zero dual-model conflict) and scores candidate
-+// Chinese vs mixed Chinese+English sentences transiently on top of TreeLM
-+// (truncated back immediately so NovaLmFilter's live prefix tree is untouched).
++// NovaMixedLmFilter (Plan A — Unified Single-Flush Layer 2 + Unbiased PMI Layer 3):
++// Runs right after lua_filter@*nova_english, reusing the already-loaded g_model
++// (zero extra RAM, works on BOTH stock 22B-char pure-Chinese gpt2.gguf AND
++// bilingual plugins like UER-102M-Bi).
++//   - Layer 2 (MLF 4-Class Placeholder + 1-Flush N-Best Rescoring): replaces each
++//     English island with a syntactically neutral Chinese anchor (系统/测试/坚持/不错/行/朋友)
++//     on CharOnly models (or native tokens on bilingual models) and scores Top-6
++//     Chinese candidates per segment in 1 batched flush() (~2-3 ms).
++//   - Layer 3 (Unbiased PMI/LLR Scoring): scores ambiguous dual-valid spans (ai/api/demo/
++//     case/data/ceo/game/mode/menu) using exact length-cancelling LLR_L + Delta_R
++//     with anti-pleonasm guard on CharOnly proxies (~1.5 ms).
++//   - RAII TruncateGuard guarantees m->lm.truncate(saved_size) on every exit path.
 +class NovaMixedLmFilter : public rime::Filter {
 + public:
 +  explicit NovaMixedLmFilter(const rime::Ticket &ticket) : Filter(ticket) {}
@@ -117,134 +134,394 @@ index 153952d..a4df8d2 100644
 +    if (!engine_ || !translation || translation->exhausted()) return translation;
 +    auto *ctx = engine_->context();
 +    if (!ctx) return translation;
-+    const string prop = ctx->get_property("nova_mixed_candidates");
-+    if (prop.empty()) return translation;
-+    ctx->set_property("nova_mixed_candidates", "");
 +
-+    // Format: `<zh_text>\x1e<mix_text>\x1e<mix_tree_escaped>[\x1e<span_meta>]`
-+    const size_t p1 = prop.find('\x1e');
-+    const size_t p2 = p1 == string::npos ? string::npos : prop.find('\x1e', p1 + 1);
-+    if (p1 == string::npos || p2 == string::npos) return translation;
-+    const size_t p3 = prop.find('\x1e', p2 + 1);
-+    const string zh_text = prop.substr(0, p1);
-+    const string mix_text = prop.substr(p1 + 1, p2 - p1 - 1);
-+    string mix_tree = (p3 == string::npos)
-+                          ? prop.substr(p2 + 1)
-+                          : prop.substr(p2 + 1, p3 - p2 - 1);
-+    const string span_meta = (p3 == string::npos) ? string() : prop.substr(p3 + 1);
-+    if (zh_text.empty() || mix_text.empty() || zh_text == mix_text) return translation;
++    const string plan_prop = ctx->get_property("nova_mixed_plan");
++    if (plan_prop.empty()) return translation;
++    ctx->set_property("nova_mixed_plan", "");
 +
-+    // Unescape \n inside mix_tree (Lua escapes newline as \x1d).
-+    for (char &ch : mix_tree) {
-+      if (ch == '\x1d') ch = '\n';
++    struct PlanSeg {
++      char kind = 0;  // 'E' english, 'C' chinese n-best, 'A' ambiguous dual-valid
++      string text;        // E: display_en | A: zh_text
++      string placeholder; // E: mlf_placeholder | A: en_text
++      string proxy;       // A: cn semantic proxy (e.g. 人工智能)
++      vector<string> cands; // C: Top-N chinese candidates
++      string chosen;      // C: winning chinese text | A: winning text
++      int c0 = 0, c1 = 0;
++      int r0 = 0, r1 = 0;
++      float margin = 1.8f;
++      bool use_en = false;
++    };
++
++    auto split_char = [](const string &s, char sep) {
++      vector<string> out;
++      size_t p = 0;
++      while (p <= s.size()) {
++        size_t q = s.find(sep, p);
++        if (q == string::npos) {
++          out.push_back(s.substr(p));
++          break;
++        }
++        out.push_back(s.substr(p, q - p));
++        p = q + 1;
++      }
++      return out;
++    };
++
++    auto utf8_tail_chars = [](const string &s, size_t max_chars) -> string {
++      vector<size_t> starts;
++      for (size_t i = 0; i < s.size();) {
++        starts.push_back(i);
++        unsigned char c = static_cast<unsigned char>(s[i]);
++        size_t step = (c < 0x80) ? 1 : (c < 0xE0) ? 2 : (c < 0xF0) ? 3 : 4;
++        i += step;
++      }
++      if (starts.size() <= max_chars) return s;
++      return s.substr(starts[starts.size() - max_chars]);
++    };
++
++    auto utf8_head_chars = [](const string &s, size_t max_chars) -> string {
++      size_t cnt = 0, i = 0;
++      while (i < s.size() && cnt < max_chars) {
++        unsigned char c = static_cast<unsigned char>(s[i]);
++        size_t step = (c < 0x80) ? 1 : (c < 0xE0) ? 2 : (c < 0xF0) ? 3 : 4;
++        i += step;
++        ++cnt;
++      }
++      return s.substr(0, (std::min)(i, s.size()));
++    };
++
++    vector<PlanSeg> segs;
++    string raw_word;
++    for (const string &rec : split_char(plan_prop, '\x1e')) {
++      if (rec.empty()) continue;
++      auto f = split_char(rec, '\x1f');
++      if (f.empty() || f[0].empty()) continue;
++      const char k = f[0][0];
++      if (k == 'E' && f.size() >= 5) {
++        PlanSeg s;
++        s.kind = 'E';
++        s.text = f[1];
++        s.placeholder = f[2].empty() ? string("系统") : f[2];
++        s.c0 = std::atoi(f[3].c_str());
++        s.c1 = std::atoi(f[4].c_str());
++        s.chosen = s.text;
++        segs.push_back(std::move(s));
++      } else if (k == 'C' && f.size() >= 4) {
++        PlanSeg s;
++        s.kind = 'C';
++        s.c0 = std::atoi(f[1].c_str());
++        s.c1 = std::atoi(f[2].c_str());
++        for (const string &cand : split_char(f[3], '\x1d')) {
++          if (!cand.empty()) s.cands.push_back(cand);
++        }
++        if (!s.cands.empty()) {
++          s.chosen = s.cands[0];
++          segs.push_back(std::move(s));
++        }
++      } else if (k == 'A' && f.size() >= 9) {
++        PlanSeg s;
++        s.kind = 'A';
++        s.text = f[1];        // zh_text (e.g. 爱)
++        s.placeholder = f[2]; // en_text (e.g. AI)
++        s.proxy = f[3];       // proxy (e.g. 人工智能)
++        s.c0 = std::atoi(f[4].c_str());
++        s.c1 = std::atoi(f[5].c_str());
++        s.r0 = std::atoi(f[6].c_str());
++        s.r1 = std::atoi(f[7].c_str());
++        s.margin = static_cast<float>(std::atof(f[8].c_str()));
++        s.chosen = s.text;
++        segs.push_back(std::move(s));
++      } else if (k == 'M' && f.size() >= 2) {
++        raw_word = f[1];
++      }
 +    }
++    if (segs.empty()) return translation;
 +
-+    // Score both sentences with the already-loaded single-brain model when it
-+    // has English subwords (e.g. UER-102M-Bi WordPiece, Supernova MixedAsciiBpe,
-+    // ByteLevelBpe). On pure-Chinese CharOnly models, skip neural rescoring.
-+    bool pick_mix = false;
++    bool any_changed = false;
++    vector<string> locked_items;
 +    {
 +      std::lock_guard<std::mutex> lock(g_mutex);
 +      auto m = g_model;
-+      if (!m || !m->tok.has_english_subwords() || m->lm.is_hybrid())
-+        return translation;
++      if (!m || m->lm.is_hybrid()) return translation;
 +
 +      const int root_tok = m->tok.root_token_id();
 +      if (root_tok < 0) return translation;
-+
-+      vector<int> ctx_toks;
-+      const string surr = ctx->get_property("nova_lm_surrounding");
-+      if (!surr.empty()) {
-+        auto enc = m->tok.encode(surr);
-+        if (enc.size() > 24) enc.erase(enc.begin(), enc.end() - 24);
-+        ctx_toks = std::move(enc);
-+      }
-+
-+      const auto zh_toks = m->tok.encode(zh_text);
-+      const auto mix_toks = m->tok.encode(mix_text);
-+      if (zh_toks.empty() || mix_toks.empty()) return translation;
++      const bool has_en_sub = m->tok.has_english_subwords();
 +
 +      const int saved_size = m->lm.size();
-+      const int need = 1 + (int)ctx_toks.size() + (int)zh_toks.size() + (int)mix_toks.size() + 4;
-+      if (saved_size + need >= m->lm.cap()) return translation;
-+
-+      try {
-+        int cur = m->lm.add(-1, root_tok);
-+        if (cur < 0) {
-+          m->lm.truncate(saved_size);
-+          return translation;
-+        }
-+        for (int t : ctx_toks) {
-+          cur = m->lm.add(cur, t);
-+          if (cur < 0) {
-+            m->lm.truncate(saved_size);
-+            return translation;
++      struct TruncateGuard {
++        Model *model;
++        int target;
++        ~TruncateGuard() {
++          if (model && model->lm.size() > target) {
++            try { model->lm.truncate(target); } catch (...) {}
 +          }
 +        }
-+        const int base = cur;
++      } guard{m.get(), saved_size};
 +
-+        auto build_chain = [&](const vector<int> &toks, vector<int> &parents) -> bool {
-+          int p = base;
-+          parents.reserve(toks.size());
-+          for (size_t i = 0; i < toks.size(); ++i) {
-+            parents.push_back(p);
-+            if (i + 1 < toks.size()) {
-+              p = m->lm.add(p, toks[i]);
-+              if (p < 0) return false;
++      auto fits = [&](int need_nodes, int max_depth) -> bool {
++        return (saved_size + need_nodes + 16 < m->lm.cap()) &&
++               (max_depth + 8 < m->lm.max_pos());
++      };
++
++      const string surr_raw = utf8_tail_chars(ctx->get_property("nova_mixed_surr"), 16);
++
++      // Helper: build a chain off parent `base`, storing each token's parent node.
++      auto add_chain = [&](int base, const vector<int> &toks, vector<int> &parents,
++                           int *last_node_out = nullptr) -> bool {
++        int p = base;
++        parents.clear();
++        parents.reserve(toks.size());
++        for (size_t i = 0; i < toks.size(); ++i) {
++          parents.push_back(p);
++          if (i + 1 < toks.size() || last_node_out != nullptr) {
++            p = m->lm.add(p, toks[i]);
++            if (p < 0) return false;
++          }
++        }
++        if (last_node_out) *last_node_out = p;
++        return true;
++      };
++
++      auto sum_logp = [&](const vector<int> &parents, const vector<int> &toks) -> float {
++        float s = 0.f;
++        for (size_t i = 0; i < toks.size(); ++i) {
++          s += m->lm.logp(parents[i], toks[i]);
++        }
++        return s;
++      };
++
++      // =====================================================================
++      // STAGE L2: 4-Class MLF Placeholder + Single-Flush N-Best Rescoring
++      // =====================================================================
++      string running_ctx = surr_raw;
++      for (auto &seg : segs) {
++        if (seg.kind == 'E') {
++          running_ctx += has_en_sub ? seg.text : seg.placeholder;
++          running_ctx = utf8_tail_chars(running_ctx, 20);
++        } else if (seg.kind == 'A') {
++          running_ctx += seg.text;
++          running_ctx = utf8_tail_chars(running_ctx, 20);
++        } else if (seg.kind == 'C') {
++          if (seg.cands.size() > 1) {
++            try {
++              const auto ctx_toks = running_ctx.empty() ? vector<int>{} : m->tok.encode(running_ctx);
++              vector<vector<int>> cand_toks;
++              cand_toks.reserve(seg.cands.size());
++              int total_nodes = 1 + static_cast<int>(ctx_toks.size());
++              int max_cand_len = 0;
++              for (const string &c : seg.cands) {
++                auto enc = m->tok.encode(c);
++                total_nodes += static_cast<int>(enc.size());
++                if (static_cast<int>(enc.size()) > max_cand_len)
++                  max_cand_len = static_cast<int>(enc.size());
++                cand_toks.push_back(std::move(enc));
++              }
++              if (fits(total_nodes, 1 + static_cast<int>(ctx_toks.size()) + max_cand_len)) {
++                int cur = m->lm.add(-1, root_tok);
++                bool ok = (cur >= 0);
++                for (size_t i = 0; ok && i < ctx_toks.size(); ++i) {
++                  cur = m->lm.add(cur, ctx_toks[i]);
++                  if (cur < 0) ok = false;
++                }
++                const int base = cur;
++                vector<vector<int>> all_parents(cand_toks.size());
++                for (size_t i = 0; ok && i < cand_toks.size(); ++i) {
++                  if (!cand_toks[i].empty()) {
++                    ok = add_chain(base, cand_toks[i], all_parents[i]);
++                  }
++                }
++                if (ok) {
++                  m->lm.flush();
++                  size_t best_idx = 0;
++                  float best_sc = -1e30f;
++                  for (size_t i = 0; i < cand_toks.size(); ++i) {
++                    if (cand_toks[i].empty()) continue;
++                    // Mean-normalized logP avoids BPE token-count bias across same-syllable candidates.
++                    const float sc = sum_logp(all_parents[i], cand_toks[i]) /
++                                     static_cast<float>(cand_toks[i].size());
++                    if (sc > best_sc) {
++                      best_sc = sc;
++                      best_idx = i;
++                    }
++                  }
++                  if (best_idx != 0) {
++                    seg.chosen = seg.cands[best_idx];
++                    any_changed = true;
++                  }
++                }
++                m->lm.truncate(saved_size);
++              }
++            } catch (...) {
++              if (m->lm.size() > saved_size) m->lm.truncate(saved_size);
 +            }
 +          }
-+          return true;
-+        };
-+
-+        vector<int> zh_parents, mix_parents;
-+        if (!build_chain(zh_toks, zh_parents) || !build_chain(mix_toks, mix_parents)) {
-+          m->lm.truncate(saved_size);
-+          return translation;
++          running_ctx += seg.chosen;
++          running_ctx = utf8_tail_chars(running_ctx, 20);
 +        }
-+        m->lm.flush();
++      }
 +
-+        auto sum_logp = [&](const vector<int> &parents, const vector<int> &toks) {
-+          float s = 0.f;
-+          for (size_t i = 0; i < toks.size(); ++i) {
-+            s += m->lm.logp(parents[i], toks[i]);
++      // =====================================================================
++      // STAGE L3: Unbiased PMI / LLR Scoring for Ambiguous Dual-Valid Nodes
++      //   S = [logP(E|L) - logP(E|∅)] - [logP(Z|L) - logP(Z|∅)]
++      //       + [logP(R|L,E) - logP(R|L,Z)]
++      // =====================================================================
++      auto pleonasm_overlap = [](const string &proxy, const string &right_ctx) -> bool {
++        if (proxy.empty() || right_ctx.empty()) return false;
++        if (right_ctx.find(proxy) != string::npos) return true;
++        // Check 2-char UTF-8 head/tail stems (e.g. `人工智能` vs `人工`/`智能`).
++        vector<size_t> starts;
++        for (size_t i = 0; i < proxy.size();) {
++          starts.push_back(i);
++          unsigned char c = static_cast<unsigned char>(proxy[i]);
++          i += (c < 0x80) ? 1 : (c < 0xE0) ? 2 : (c < 0xF0) ? 3 : 4;
++        }
++        if (starts.size() >= 2) {
++          const string head2 = proxy.substr(0, starts.size() > 2 ? starts[2] : proxy.size());
++          if (head2.size() >= 6 && right_ctx.find(head2) != string::npos) return true;
++          if (starts.size() >= 4) {
++            const string tail2 = proxy.substr(starts[starts.size() - 2]);
++            if (tail2.size() >= 6 && right_ctx.find(tail2) != string::npos) return true;
 +          }
-+          return s;
-+        };
++        }
++        return false;
++      };
 +
-+        const float zh_score = sum_logp(zh_parents, zh_toks);
-+        const float mix_score = sum_logp(mix_parents, mix_toks);
-+        m->lm.truncate(saved_size);
++      for (size_t idx = 0; idx < segs.size(); ++idx) {
++        auto &seg = segs[idx];
++        if (seg.kind != 'A') continue;
 +
-+        // Mild conservatism margin preventing shorter English subwords from
-+        // overriding natural everyday Chinese phrases (calibrated from v0.13.1).
-+        const int tok_diff = (std::max)(0, static_cast<int>(zh_toks.size()) -
-+                                               static_cast<int>(mix_toks.size()));
-+        const float margin = 0.6f + 1.2f * static_cast<float>(tok_diff);
-+        pick_mix = (mix_score > zh_score + margin);
-+      } catch (...) {
-+        if (m->lm.size() > saved_size) m->lm.truncate(saved_size);
-+        return translation;
++        // Build clean L_ctx (from surr + already-rescored preceding segments)
++        // and clean R_ctx (first <=4 chars of already-rescored following segments).
++        string l_ctx = surr_raw;
++        for (size_t j = 0; j < idx; ++j) {
++          if (segs[j].kind == 'E') l_ctx += has_en_sub ? segs[j].text : segs[j].placeholder;
++          else l_ctx += segs[j].chosen;
++        }
++        l_ctx = utf8_tail_chars(l_ctx, 18);
++
++        string r_ctx;
++        for (size_t j = idx + 1; j < segs.size(); ++j) {
++          if (segs[j].kind == 'E') r_ctx += has_en_sub ? segs[j].text : segs[j].placeholder;
++          else r_ctx += segs[j].chosen;
++          if (r_ctx.size() >= 18) break;
++        }
++        r_ctx = utf8_head_chars(r_ctx, 4);
++
++        const string &e_rep = has_en_sub ? seg.placeholder : seg.proxy;
++        if (e_rep.empty() || seg.text.empty()) continue;
++        // Anti-pleonasm & clause-end safety on CharOnly semantic proxies:
++        if (!has_en_sub) {
++          if (r_ctx.empty()) continue;
++          if (pleonasm_overlap(e_rep, r_ctx)) continue;
++        }
++
++        try {
++          const auto l_toks = l_ctx.empty() ? vector<int>{} : m->tok.encode(l_ctx);
++          const auto e_toks = m->tok.encode(e_rep);
++          const auto z_toks = m->tok.encode(seg.text);
++          const auto r_toks = r_ctx.empty() ? vector<int>{} : m->tok.encode(r_ctx);
++          if (e_toks.empty() || z_toks.empty()) continue;
++
++          const int need = 1 + static_cast<int>(l_toks.size()) +
++                           2 * static_cast<int>(e_toks.size() + z_toks.size() + r_toks.size()) + 8;
++          const int depth = 1 + static_cast<int>(l_toks.size() +
++                                                 (std::max)(e_toks.size(), z_toks.size()) +
++                                                 r_toks.size());
++          if (!fits(need, depth)) continue;
++
++          const int root_n = m->lm.add(-1, root_tok);
++          if (root_n < 0) {
++            m->lm.truncate(saved_size);
++            continue;
++          }
++          int l_node = root_n;
++          bool ok = true;
++          for (int t : l_toks) {
++            l_node = m->lm.add(l_node, t);
++            if (l_node < 0) { ok = false; break; }
++          }
++
++          vector<int> p_e0, p_z0, p_el, p_zl, p_re, p_rz;
++          int after_e = -1, after_z = -1;
++          if (ok) ok = add_chain(root_n, e_toks, p_e0);
++          if (ok) ok = add_chain(root_n, z_toks, p_z0);
++          if (ok) ok = add_chain(l_node, e_toks, p_el, r_toks.empty() ? nullptr : &after_e);
++          if (ok) ok = add_chain(l_node, z_toks, p_zl, r_toks.empty() ? nullptr : &after_z);
++          if (ok && !r_toks.empty()) {
++            ok = add_chain(after_e, r_toks, p_re) && add_chain(after_z, r_toks, p_rz);
++          }
++
++          if (ok) {
++            m->lm.flush();
++            const float llr_e = l_toks.empty() ? 0.f : (sum_logp(p_el, e_toks) - sum_logp(p_e0, e_toks));
++            const float llr_z = l_toks.empty() ? 0.f : (sum_logp(p_zl, z_toks) - sum_logp(p_z0, z_toks));
++            const float delta_r = r_toks.empty()
++                                      ? 0.f
++                                      : (sum_logp(p_re, r_toks) - sum_logp(p_rz, r_toks));
++            const float pmi_score = (llr_e - llr_z) + delta_r;
++            const float thresh = seg.margin + (r_toks.empty() ? 1.2f : 0.f);
++            if (pmi_score > thresh) {
++              seg.use_en = true;
++              seg.chosen = seg.placeholder;
++              any_changed = true;
++              if (seg.r1 > seg.r0) {
++                char buf[128];
++                snprintf(buf, sizeof buf, "%d:%d:%s", seg.r0, seg.r1, seg.placeholder.c_str());
++                locked_items.push_back(buf);
++              }
++            }
++          }
++          m->lm.truncate(saved_size);
++        } catch (...) {
++          if (m->lm.size() > saved_size) m->lm.truncate(saved_size);
++        }
 +      }
 +    }
 +
-+    if (!pick_mix) return translation;
++    if (!any_changed) return translation;
 +
++    string final_text;
++    for (const auto &seg : segs) final_text += seg.chosen;
 +    auto first = translation->Peek();
-+    if (!first) return translation;
++    if (!first || final_text.empty() || final_text == first->text()) return translation;
++
 +    auto out = rime::New<rime::FifoTranslation>();
 +    out->Append(rime::New<rime::SimpleCandidate>(
-+        "english", first->start(), first->end(), mix_text, ""));
++        "english", first->start(), first->end(), final_text, "", first->preedit()));
 +    while (!translation->exhausted()) {
 +      auto c = translation->Peek();
 +      translation->Next();
-+      if (c && c->text() != mix_text) out->Append(c);
++      if (c && c->text() != final_text) out->Append(c);
 +    }
-+    if (!mix_tree.empty()) {
-+      ctx->set_property("nova_tree", mix_tree);
-+      ctx->set_property("nova_tree_input", ctx->input());
++
++    // Rebuild a clean nova_tree matching `segs` (preserving exact [c0, c1] offsets and 'e' flags)
++    // so both Nova panel and classic_bar=1 stay 100% consistent with `final_text`.
++    const string inp = ctx->input();
++    string new_tree;
++    for (size_t i = 0; i < segs.size(); ++i) {
++      const auto &seg = segs[i];
++      const bool is_en = (seg.kind == 'E') || (seg.kind == 'A' && seg.use_en);
++      string seg_code;
++      if (seg.c0 >= 0 && seg.c1 <= static_cast<int>(inp.size()) && seg.c1 > seg.c0) {
++        seg_code = inp.substr(seg.c0, seg.c1 - seg.c0);
++      }
++      if (!new_tree.empty()) new_tree += '\n';
++      new_tree += is_en ? "0ea0\t" : "0a0\t";
++      new_tree += std::to_string(seg.c0) + "\t" + std::to_string(seg.c1) + "\t" +
++                  seg_code + "\t" + seg.chosen + "\x1f";
 +    }
-+    if (!span_meta.empty()) {
-+      ctx->set_property("nova_mixed_locked", span_meta);
++    if (!new_tree.empty()) {
++      ctx->set_property("nova_tree", new_tree);
++      ctx->set_property("nova_tree_input", inp);
++    }
++    if (!locked_items.empty() && !raw_word.empty()) {
++      string meta = raw_word + "\t";
++      for (size_t i = 0; i < locked_items.size(); ++i) {
++        if (i > 0) meta += ';';
++        meta += locked_items[i];
++      }
++      ctx->set_property("nova_mixed_locked", meta);
 +    }
 +    return out;
 +  }
@@ -260,7 +537,7 @@ index 153952d..a4df8d2 100644
  
  static void rime_nova_lm_finalize() {
 diff --git a/nova-schema/lua/nova_english.lua b/nova-schema/lua/nova_english.lua
-index 5f09851..33f40ed 100644
+index 5f09851..e5ea54a 100644
 --- a/nova-schema/lua/nova_english.lua
 +++ b/nova-schema/lua/nova_english.lua
 @@ -220,6 +220,7 @@ local function query_alts(env, code, skip_text, limit)
@@ -282,7 +559,7 @@ index 5f09851..33f40ed 100644
          end
      end
      return blocks
-@@ -512,38 +515,615 @@ local function lexicon_run(env, units)
+@@ -512,38 +515,857 @@ local function lexicon_run(env, units)
      return parts
  end
  
@@ -521,13 +798,16 @@ index 5f09851..33f40ed 100644
 +    end
 +    local out = {}
 +    for _, sp in ipairs(mem.spans) do
-+        -- Only lock spans that ALREADY had >=1 character typed after them in the
-+        -- previous state (prevents premature locking of unfinished prefixes like
-+        -- `laid` -> `laidao` or `woyongai` -> `woyongaixin`).
++        -- Fix 1A (Complete-Syllable Lock Guard): ONLY lock a span once at least
++        -- ONE complete clean syllable has been typed AFTER `sp.r1` (prevents
++        -- premature 1-byte locking like `woyongaix` -> `我用AI心`!).
 +        if sp.r1 < #mem.raw and sp.r1 < #word then
 +            local a, b = r_start[sp.r0], r_end[sp.r1]
 +            if a and b and a <= b and not (a == 1 and b == #units) then
-+                out[#out + 1] = { a = a, b = b, text = sp.text, locked = true }
++                local next_u = units[b + 1]
++                if next_u and (is_clean(next_u) or #word - sp.r1 >= 3) then
++                    out[#out + 1] = { a = a, b = b, text = sp.text, locked = true }
++                end
 +            end
 +        end
 +    end
@@ -611,7 +891,9 @@ index 5f09851..33f40ed 100644
 +            end
 +            -- 3b. Orphan 1-char `ai` block in nova_tree + pure tool left slot (用/拿/靠/让/调/测/装/跑/训)
 +            --     OR tool/demo left + final particle (`啊/吧/呢/嘛/呀/哦/哈/啦`) at clause end.
-+            if not matched_ai and upstream and #upstream > 0 then
++            --     Fix 1A: require `units[i + 1]` to be a COMPLETE clean syllable so incomplete
++            --     consonant `x` in `woyongaix` (`我用爱心`) NEVER prematurely fires `AI`!
++            if not matched_ai and i < n and is_clean(units[i + 1]) and upstream and #upstream > 0 then
 +                local is_orp, prev_t, next_t = upstream_orphan_info(upstream, offsets[i], offsets[i + 1])
 +                if is_orp == true then
 +                    local l1 = utf8_last_char(prev_t)
@@ -629,12 +911,9 @@ index 5f09851..33f40ed 100644
 +        end
 +    end
 +
-+    -- 4. Dual-valid English words inside clean pinyin:
-+    --    4a. High-frequency zero-collision acronyms/words (`DIRECT_SHORT_EN`) when orphaned;
-+    --    4b. Universal dictionary-wide GPT-2 anomaly rule: ANY >=4-letter English word
-+    --        in `words` (22,895 words!) whose Chinese decoding shattered into 1-char
-+    --        orphan blocks AND GPT-2 itself flagged orange ('u' = 90% wrong Chinese!),
-+    --        with no natural Chinese function/pronoun chars inside!
++    -- 4. High-frequency zero-collision dual-valid acronyms (`DIRECT_SHORT_EN`) when orphaned.
++    --    (Fix 1B: removed blanket 22.8K `'u'` hijack that broke Chinese names/dialects like
++    --    李娜/莫得/尼克; ambiguous dual-valid words are scored cleanly by Layer 3 PMI/LLR!)
 +    for a = 1, n - 1 do
 +        local rsub = units[a].raw
 +        for b = a + 1, math.min(n, a + 3) do
@@ -648,25 +927,14 @@ index 5f09851..33f40ed 100644
 +                    if is_orp ~= false then
 +                        try_add_span(spans, a, b, canon)
 +                    end
-+                elseif not canon and #rsub >= 4 and words[rsub]
-+                    and not is_lexicon_word(env, codes(units, a, b))
-+                    and not overlaps_word(env, units, a, b) then
-+                    local is_orp, _, _, any_u, _, has_fn = upstream_orphan_info(upstream, offsets[a], offsets[b + 1])
-+                    if is_orp == true and any_u and not has_fn then
-+                        try_add_span(spans, a, b, CANON_UPPER_EN[rsub] or rsub)
-+                    end
 +                end
 +            end
 +        end
 +    end
 +
 +    -- 5. Law A: Final-Particle Tail-Consonant Split (e.g. `这个bug啊`=`bu+ga`,
-+    --    `用CAD啊`=`ca+da`, `发个tip啊`=`ti+pa`, `用git啊`=`gi+ta`, `发个PDF啊`=`p+d+fa`).
-+    --    Works universally across the entire 22,895-word English dictionary whenever:
-+    --      - Tier A1: prefix has non-pinyin units (0% CN FPR);
-+    --      - Tier A2: clean-pinyin fusion shattered into orphan 1-char blocks AND either
-+    --                 in high-freq tech set OR GPT-2 itself flagged orange ('u') and
-+    --                 tail decoded char is not a natural Chinese pronoun/particle!
++    --    `用CAD啊`=`ca+da`, `用git啊`=`gi+ta`, `发个PDF啊`=`p+d+fa`).
++    --    Fix 1C: check `not has_fn` across the ENTIRE span (never hijacks `他怕`/`拔大`/`擦破`).
 +    if n >= 3 then
 +        local last_raw = units[n].raw
 +        local vowel = last_raw:sub(-1)
@@ -686,18 +954,13 @@ index 5f09851..33f40ed 100644
 +                        best_canon = CANON_UPPER_EN[cand_en] or cand_en
 +                        break
 +                    elseif all_clean(units, a, n)
++                        and CLEAN_PARTICLE_FUSED_EN[cand_en]
 +                        and not is_lexicon_word(env, codes(units, a, n))
 +                        and not overlaps_word(env, units, a, n) then
-+                        local is_orp, _, _, any_u, last_ch, _ = upstream_orphan_info(upstream, offsets[a], offsets[n + 1])
-+                        if CLEAN_PARTICLE_FUSED_EN[cand_en] and is_orp ~= false then
++                        local is_orp, _, _, _, _, has_fn = upstream_orphan_info(upstream, offsets[a], offsets[n + 1])
++                        if is_orp ~= false and not has_fn then
 +                            best_a = a
 +                            best_canon = CLEAN_PARTICLE_FUSED_EN[cand_en]
-+                            break
-+                        elseif is_orp == true and any_u and not NATURAL_SINGLE_CN[last_ch] then
-+                            -- Universal zero-hardcoding rule: GPT-2 confirmed the forced Chinese
-+                            -- single chars (like 不嘎 / 擦大 / 提怕 / 把嘎) are abnormal!
-+                            best_a = a
-+                            best_canon = CANON_UPPER_EN[cand_en] or cand_en
 +                            break
 +                        end
 +                    end
@@ -738,36 +1001,294 @@ index 5f09851..33f40ed 100644
 +    return spans
 +end
 +
-+-- Find an ambiguous short English span (e.g. orphan ai/data/game/time/meta) to
-+-- score via nova_mixed_lm_filter, preserving any already-collected direct/locked spans.
-+local function propose_neural_mixed(env, units, base_spans, upstream)
-+    local n = #units
-+    local offsets, c = {}, 0
-+    for i, u in ipairs(units) do
-+        offsets[i] = c
-+        c = c + #u.code
++-- 4-Class (+ Person Name) MLF Syntactic Placeholders for CharOnly GPT-2 Layer 2:
++-- Preserves Chinese grammar (`的/地/得`, `在/再`, `他/她/它`, verb complements) with ~0 ms cost.
++local MLF_VP_TRANS = {
++    debug = true, push = true, pull = true, merge = true, check = true, test = true,
++    run = true, build = true, deploy = true, copy = true, paste = true, click = true,
++    login = true, install = true, update = true, upload = true, download = true,
++    import = true, export = true, render = true, commit = true, reset = true,
++    ping = true, grep = true, diff = true, chat = true, call = true, send = true,
++    save = true, load = true, open = true, close = true, edit = true, play = true,
++    show = true, sync = true, fix = true, add = true, cut = true, set = true, get = true,
++}
++local MLF_VP_COMP = { hold = true, carry = true, stand = true, handle = true }
++local MLF_ADJ = {
++    nice = true, cool = true, good = true, fine = true, great = true, best = true,
++    fast = true, slow = true, high = true, low = true, easy = true, hard = true,
++    free = true, real = true, true_ = true, fake = true, safe = true, clean = true,
++    clear = true, smart = true, super = true, pro = true, max = true, plus = true,
++}
++local MLF_INTJ = {
++    ok = true, okay = true, yes = true, no = true, hi = true, hey = true,
++    hello = true, bye = true, thanks = true, sorry = true, wow = true, haha = true,
++}
++local MLF_PERSON = {
++    alice = true, lisa = true, mike = true, john = true, jack = true, mary = true,
++    peter = true, tom = true, amy = true, ben = true, david = true, kevin = true,
++    james = true, alex = true, sarah = true, anna = true, emma = true, lucy = true,
++    lily = true, rose = true, kate = true, mark = true, paul = true, eric = true,
++}
++
++local function mlf_placeholder(en_word, prev_cn, next_cn)
++    local w = (en_word or ""):lower()
++    if MLF_PERSON[w] then return "朋友" end
++    if MLF_VP_COMP[w] then return "坚持" end
++    if MLF_INTJ[w] then return "行" end
++    if MLF_ADJ[w] then return "不错" end
++    if MLF_VP_TRANS[w] then return "测试" end
++    local r2 = next_cn or ""
++    if r2:find("^不住") or r2:find("^不了") or r2:find("^起来") then return "坚持" end
++    if r2:find("^一下") or r2:find("^完") or r2:find("^掉") or r2:find("^过") then return "测试" end
++    local l1 = utf8_last_char(prev_cn or "")
++    if l1 == "很" or l1 == "太" or l1 == "挺" or l1 == "真" or l1 == "超" or l1 == "最" then
++        return "不错"
 +    end
-+    offsets[n + 1] = c
-+    for a = 1, n do
-+        local rsub = ""
-+        for b = a, math.min(n, a + 2) do
-+            rsub = rsub .. units[b].raw
-+            local canon = NEURAL_SHORT_EN[rsub]
-+            if canon and not (a == 1 and b == n) and all_clean(units, a, b) then
-+                local span_ok = (a == b) or (not is_lexicon_word(env, codes(units, a, b)))
-+                local is_orp = upstream_orphan_info(upstream, offsets[a], offsets[b + 1])
-+                if span_ok and is_orp ~= false then
-+                    local merged = {}
-+                    for _, s in ipairs(base_spans or {}) do merged[#merged + 1] = s end
-+                    if try_add_span(merged, a, b, canon) then
-+                        local parts, locked = build_multi_span_parts(env, units, merged)
-+                        if parts then return parts, locked end
++    if l1 == "先" or l1 == "去" or l1 == "别" or l1 == "再" then
++        return "测试"
++    end
++    if (prev_cn or "") == "" and (r2 == "了" or r2 == "啊" or r2 == "吧" or r2 == "吗" or r2 == "呢") then
++        return "行"
++    end
++    return "系统"
++end
++
++-- Semantic proxies & calibrated PMI/LLR margins for Layer 3 dual-valid disambiguation
++-- (only used on CharOnly stock GPT-2; bilingual UER-102M-Bi uses native English subwords!).
++local DUAL_PROXY_MAP = {
++    ai = "人工智能", api = "接口", demo = "演示", case = "案例", data = "数据",
++    ceo = "总裁", game = "游戏", menu = "菜单", mode = "模式",
++}
++local DUAL_MARGIN_MAP = {
++    ai = 2.2, api = 1.4, demo = 1.6, case = 1.6, data = 1.8,
++    ceo = 1.4, game = 1.8, menu = 1.6, mode = 1.8,
++}
++
++-- Fast beam=8 DP generating Top-N distinct Chinese candidates for a Chinese segment
++-- (`cn_units`), ensuring Layer 2's 1-Flush GPT-2 rescorer sees real multi-char phrases
++-- (e.g. `的优先使用权和新的` alongside greedy `得有限使用劝和新的`) in <0.5 ms.
++local function generate_cn_nbest(env, cn_units, base_text, limit)
++    limit = limit or 6
++    local n = cn_units and #cn_units or 0
++    if n == 0 then return base_text and { base_text } or {} end
++    if n == 1 then
++        local out, seen = {}, {}
++        if base_text and base_text ~= "" then out[1] = base_text; seen[base_text] = true end
++        local alts = query_alts(env, cn_units[1].code, base_text, limit - #out)
++        for _, a in ipairs(alts) do
++            if not seen[a] then seen[a] = true; out[#out + 1] = a end
++        end
++        return out
++    end
++    -- Cap length to keep per-keystroke Lua work <0.5ms.
++    if n > 18 then return base_text and { base_text } or {} end
++
++    local edges = {}
++    for i = 1, n do edges[i] = {} end
++    for i = 1, n do
++        local sub = {}
++        for L = 1, math.min(4, n - i + 1) do
++            sub[L] = cn_units[i + L - 1].code
++            local sub_code = table.concat(sub)
++            local seg = Segment(0, #sub_code)
++            seg.tags = Set { "abc" }
++            local tr = env.translator:query(sub_code, seg)
++            if tr then
++                local got, seen = 0, {}
++                local max_k = (L == 1) and 4 or 3
++                for cand in tr:iter() do
++                    if cand._end == #sub_code and cand.text ~= "" and not seen[cand.text] then
++                        if L == 1 or cand.type ~= "sentence" then
++                            seen[cand.text] = true
++                            local q = math.log(math.max(cand.quality or 1e-6, 1e-6)) - 2.2
++                            edges[i][#edges[i] + 1] = { to = i + L, text = cand.text, score = q }
++                            got = got + 1
++                            if got >= max_k then break end
++                        end
 +                    end
++                    if got == 0 and cand._end ~= #sub_code then break end
 +                end
 +            end
 +        end
 +    end
-+    return nil, nil
++
++    local beam_w = 8
++    local dp = {}
++    for i = 1, n + 1 do dp[i] = {} end
++    dp[1][1] = { text = "", score = 0 }
++    for i = 1, n do
++        local states = dp[i]
++        if #states > 0 then
++            table.sort(states, function(x, y) return x.score > y.score end)
++            local lim = math.min(#states, beam_w)
++            for s_idx = 1, lim do
++                local st = states[s_idx]
++                for _, e in ipairs(edges[i]) do
++                    local dst = dp[e.to]
++                    dst[#dst + 1] = { text = st.text .. e.text, score = st.score + e.score }
++                end
++            end
++        end
++    end
++
++    local final_states = dp[n + 1]
++    table.sort(final_states, function(x, y) return x.score > y.score end)
++    local out, seen = {}, {}
++    if base_text and base_text ~= "" then
++        out[1] = base_text
++        seen[base_text] = true
++    end
++    for _, st in ipairs(final_states) do
++        if not seen[st.text] then
++            seen[st.text] = true
++            out[#out + 1] = st.text
++            if #out >= limit then break end
++        end
++    end
++    return out
++end
++
++-- Build unified Plan A `nova_mixed_plan` string (`E` / `C` / `A` / `M` records) for
++-- NovaMixedLmFilter (Layer 2 single-flush MLF rescoring + Layer 3 unbiased PMI/LLR).
++-- Works on BOTH clean-pinyin sentences (Layer 3) AND mixed sentences with earlier
++-- non-clean English islands like `agent` (Layer 2 + Layer 3 together!).
++local function build_mixed_plan(env, word, units, parts, upstream, has_direct_en)
++    local n = #units
++    local offsets, raw_off, c, r = {}, {}, 0, 0
++    for i, u in ipairs(units) do
++        offsets[i] = c
++        raw_off[i] = r
++        c = c + #u.code
++        r = r + #u.raw
++    end
++    offsets[n + 1] = c
++    raw_off[n + 1] = r
++
++    -- Find up to 2 ambiguous dual-valid spans inside Chinese parts for Layer 3 PMI/LLR.
++    local function find_ambig_in_range(u_from, u_to)
++        local found = {}
++        local i = u_from
++        while i <= u_to do
++            local best_b, best_key, best_canon
++            local rsub = ""
++            for b = i, math.min(u_to, i + 2) do
++                rsub = rsub .. units[b].raw
++                local canon = NEURAL_SHORT_EN[rsub]
++                if canon and not (i == 1 and b == n) and all_clean(units, i, b) then
++                    local span_ok = (i == b) or (not is_lexicon_word(env, codes(units, i, b)))
++                    local is_orp = upstream_orphan_info(upstream, offsets[i], offsets[b + 1])
++                    if span_ok and is_orp ~= false then
++                        best_b, best_key, best_canon = b, rsub, canon
++                    end
++                end
++            end
++            if best_b then
++                found[#found + 1] = {
++                    a = i, b = best_b, key = best_key, en = best_canon,
++                    proxy = DUAL_PROXY_MAP[best_key] or "",
++                    margin = DUAL_MARGIN_MAP[best_key] or 1.8,
++                }
++                i = best_b + 1
++                if #found >= 2 then break end
++            else
++                i = i + 1
++            end
++        end
++        return found
++    end
++
++    -- Build raw_parts if called on a pure-Chinese sentence (parts == nil).
++    local work_parts = parts
++    if not work_parts then
++        local cn_u = {}
++        for i = 1, n do
++            cn_u[i] = { c0 = offsets[i], c1 = offsets[i + 1], code = units[i].code, u_idx = i }
++        end
++        work_parts = { { c0 = 0, c1 = offsets[n + 1], cn_units = cn_u, text = "" } }
++    end
++
++    -- Map c0 -> unit index for Chinese parts.
++    local c_to_u = {}
++    for i = 1, n do c_to_u[offsets[i]] = i end
++
++    local recs = {}
++    local need_plan = false
++    local seen_en = false
++
++    for p_idx, p in ipairs(work_parts) do
++        if p.en then
++            seen_en = true
++            local prev_cn = (p_idx > 1 and not work_parts[p_idx - 1].en) and (work_parts[p_idx - 1].text or "") or ""
++            local next_cn = (p_idx < #work_parts and not work_parts[p_idx + 1].en) and (work_parts[p_idx + 1].text or "") or ""
++            local ph = mlf_placeholder(p.en, prev_cn, next_cn)
++            recs[#recs + 1] = string.format("E\31%s\31%s\31%d\31%d", p.en, ph, p.c0, p.c1)
++        elseif p.literal then
++            recs[#recs + 1] = string.format("C\31%d\31%d\31%s", p.c0, p.c1, p.text or "")
++        else
++            -- Chinese segment: locate unit range [u_from .. u_to]
++            local u_from = c_to_u[p.c0]
++            local u_to
++            if u_from and p.cn_units then
++                u_to = u_from + #p.cn_units - 1
++            end
++            local ambigs = (u_from and u_to and u_to <= n) and find_ambig_in_range(u_from, u_to) or {}
++
++            local function emit_cn_sub(sf, st, fallback_txt)
++                if sf > st then return end
++                local sc0, sc1 = offsets[sf], offsets[st + 1]
++                local slice = (not seen_en) and upstream_slice(upstream, sc0, sc1) or nil
++                if slice then
++                    local t = {}
++                    for _, b in ipairs(slice) do t[#t + 1] = b.text end
++                    recs[#recs + 1] = string.format("C\31%d\31%d\31%s", sc0, sc1, table.concat(t))
++                    return
++                end
++                local sub_u = {}
++                for k = sf, st do
++                    sub_u[#sub_u + 1] = { c0 = offsets[k], c1 = offsets[k + 1], code = units[k].code }
++                end
++                local sub_code = codes(units, sf, st)
++                local base_t = (fallback_txt and fallback_txt ~= "") and fallback_txt or (translate(env, sub_code) or "")
++                if has_direct_en and (st - sf + 1) >= 2 then
++                    local cands = generate_cn_nbest(env, sub_u, base_t, 6)
++                    if #cands > 1 then need_plan = true end
++                    recs[#recs + 1] = string.format("C\31%d\31%d\31%s", sc0, sc1, table.concat(cands, "\29"))
++                else
++                    recs[#recs + 1] = string.format("C\31%d\31%d\31%s", sc0, sc1, base_t)
++                end
++            end
++
++            if #ambigs > 0 then
++                need_plan = true
++                local cur = u_from
++                for _, am in ipairs(ambigs) do
++                    emit_cn_sub(cur, am.a - 1, nil)
++                    local zh_span = translate(env, codes(units, am.a, am.b)) or ""
++                    local sl = (not seen_en) and upstream_slice(upstream, offsets[am.a], offsets[am.b + 1]) or nil
++                    if sl then
++                        local t = {}
++                        for _, b in ipairs(sl) do t[#t + 1] = b.text end
++                        zh_span = table.concat(t)
++                    end
++                    recs[#recs + 1] = string.format("A\31%s\31%s\31%s\31%d\31%d\31%d\31%d\31%.2f",
++                        zh_span, am.en, am.proxy, offsets[am.a], offsets[am.b + 1],
++                        raw_off[am.a], raw_off[am.b + 1], am.margin)
++                    cur = am.b + 1
++                end
++                emit_cn_sub(cur, u_to, nil)
++            else
++                if u_from and u_to and u_to <= n then
++                    emit_cn_sub(u_from, u_to, p.text)
++                else
++                    recs[#recs + 1] = string.format("C\31%d\31%d\31%s", p.c0, p.c1, p.text or "")
++                end
++            end
++        end
++    end
++
++    if not need_plan then return "" end
++    recs[#recs + 1] = "M\31" .. word
++    return table.concat(recs, "\30")
 +end
 +
 +-- Extract locked byte spans from parts returned by build_mixed().
@@ -791,16 +1312,6 @@ index 5f09851..33f40ed 100644
 +        end
 +    end
 +    return locked
-+end
-+
-+-- Serialize locked spans as `raw\tr0:r1:text;...` for nova_mixed_lm_filter.
-+local function encode_locked_meta(raw, locked)
-+    if not locked or #locked == 0 then return "" end
-+    local items = {}
-+    for _, sp in ipairs(locked) do
-+        items[#items + 1] = string.format("%d:%d:%s", sp.r0, sp.r1, sp.text)
-+    end
-+    return raw .. "\t" .. table.concat(items, ";")
 +end
 +
 +-- Merge non-clean English spans found by build_mixed() with direct/locked spans
@@ -834,7 +1345,7 @@ index 5f09851..33f40ed 100644
 +    return build_multi_span_parts(env, units, merged)
 +end
 +
-+-- 全拼的首选该不该换成英文：返回 (纯英文字符串, 直接混输分段, 神经打分待定混输分段, 直接锁定列表, 神经锁定列表)。
++-- 全拼的首选该不该换成英文：返回 (纯英文字符串, 直接混输分段, 统一PlanA串, 直接锁定列表)。
  local function quanpin_pick(env, word, tree)
      local groups = quanpin._groups(env.engine.context)
      local ok, units = pcall(quanpin._tokenize, word, "", false, "quanpin", next(groups) and groups or nil)
@@ -853,7 +1364,7 @@ index 5f09851..33f40ed 100644
 -    for _, u in ipairs(units) do
 -        if u.kind == "j" then jian = jian + 1
 -        elseif u.kind ~= "s" then odd = odd + 1 end
-+    if not ok or not units or #units == 0 then return nil, nil, nil, nil, nil end
++    if not ok or not units or #units == 0 then return nil, nil, "", nil end
 +
 +    local upstream = parse_upstream_tree(tree)
 +    local prev_raw = env.last_raw or ""
@@ -871,17 +1382,17 @@ index 5f09851..33f40ed 100644
 +    if is_all_clean then
 +        -- 整串是英文词、也切得成音节时，看中文是不是一个字一个字凑出来的。
 +        if #direct_spans == 0 and words[word] and #units >= 2 and line_count(tree) == #units then
-+            return word, nil, nil, nil, nil
++            return word, nil, "", nil
 +        end
 +        if #direct_spans > 0 then
 +            local parts, locked = build_multi_span_parts(env, units, direct_spans)
-+            -- Also check if there is an additional ambiguous short word for neural reranking.
-+            local n_parts, n_locked = propose_neural_mixed(env, units, direct_spans, upstream)
-+            if parts then return nil, parts, n_parts, locked, n_locked end
++            if parts then
++                local plan = build_mixed_plan(env, word, units, parts, upstream, true)
++                return nil, parts, plan, locked
++            end
 +        end
-+        local n_parts, n_locked = propose_neural_mixed(env, units, nil, upstream)
-+        if n_parts then return nil, nil, n_parts, nil, n_locked end
-+        return nil, nil, nil, nil, nil
++        local plan = build_mixed_plan(env, word, units, nil, upstream, false)
++        return nil, nil, plan, nil
      end
 -    -- 还在打一个英文词。只有一个中文词（zgr 是「中国人」）时，三个字母的不换，免得抢了简拼。
 -    local prefix = prefixes[word] and (odd > 0 or jian >= 2)
@@ -892,8 +1403,8 @@ index 5f09851..33f40ed 100644
 +
 +    -- Non-clean pinyin (contains English-only letters, jianpin, or incomplete tail consonant):
 +    if #direct_spans == 0 then
-+        if words[word] then return word, nil, nil, nil, nil end
-+        if #word < 3 then return nil, nil, nil, nil, nil end
++        if words[word] then return word, nil, "", nil end
++        if #word < 3 then return nil, nil, "", nil end
 +        local jian, odd = 0, 0
 +        for _, u in ipairs(units) do
 +            if u.kind == "j" then jian = jian + 1
@@ -903,7 +1414,7 @@ index 5f09851..33f40ed 100644
 +        local foreign = odd >= 2 or (jian + odd >= 4 and (jian + odd) * 2 >= #word)
 +        if (prefix or foreign) and ((#word >= 4 and prefix) or line_count(tree) ~= 1)
 +            and not is_clean(units[1]) and not typing_chinese(units, 1, #units) then
-+            return word, nil, nil, nil, nil
++            return word, nil, "", nil
 +        end
      end
 +
@@ -911,19 +1422,27 @@ index 5f09851..33f40ed 100644
 -        local ok2, parts = pcall(build_mixed, env, word, units)
 -        if ok2 and parts then return nil, parts end
 +        local bm_parts, bm_locked = merge_build_mixed_spans(env, word, units, direct_spans)
-+        if bm_parts then return nil, bm_parts, nil, bm_locked, nil end
-     end
--    return nil, nil
++        if bm_parts then
++            -- Fix Bug #2: ALWAYS emit unified Plan A (Layer 2 + Layer 3) even when
++            -- `is_all_clean == false` (fixes `agentdeyouxianshiyongquanhexindeaidamoxing`!).
++            local plan = build_mixed_plan(env, word, units, bm_parts, upstream, true)
++            return nil, bm_parts, plan, bm_locked
++        end
++    end
 +
 +    if #direct_spans > 0 then
 +        local parts, locked = build_multi_span_parts(env, units, direct_spans)
-+        if parts then return nil, parts, nil, locked, nil end
-+    end
-+    return nil, nil, nil, nil, nil
++        if parts then
++            local plan = build_mixed_plan(env, word, units, parts, upstream, true)
++            return nil, parts, plan, locked
++        end
+     end
+-    return nil, nil
++    return nil, nil, "", nil
  end
  
  -- 只有一块、覆盖整串的树：`标记\t起\t止\t键\t文字\t备选...`，格式见 nova_sentences 的树状候选一节。
-@@ -590,6 +1170,8 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+@@ -590,6 +1412,8 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
                  if cn_fb and cn_fb ~= p.en then alts[1] = cn_fb end
              end
              emit_block(p.c0, p.c1, seg_code, p.en, true, alts)
@@ -932,7 +1451,7 @@ index 5f09851..33f40ed 100644
          else
              local slice = upstream_slice(upstream, p.c0, p.c1)
              if slice then
-@@ -624,21 +1206,28 @@ end
+@@ -624,21 +1448,29 @@ end
  local function init(env)
      load_words()
      env.translator = Component.Translator(env.engine, "", "script_translator@translator")
@@ -941,6 +1460,7 @@ index 5f09851..33f40ed 100644
  
  local function func(input, env)
      local ctx = env.engine.context
++    ctx:set_property("nova_mixed_plan", "")
 +    ctx:set_property("nova_mixed_candidates", "")
      sync_plugin_en_dicts(ctx)
 +    sync_neural_locked(env, ctx)
@@ -961,7 +1481,7 @@ index 5f09851..33f40ed 100644
          for cand in input:iter() do yield(cand) end
          return
      end
-@@ -649,15 +1238,30 @@ local function func(input, env)
+@@ -649,15 +1481,25 @@ local function func(input, env)
              first = cand
              local tree = ctx:get_property("nova_tree") or ""
              if chosen_in(tree) or cand.type == "date" or cand.type == "nova_phrase" then
@@ -975,38 +1495,24 @@ index 5f09851..33f40ed 100644
              end
 -            local pure_en, mixed_parts
 -            if is_quanpin then pure_en, mixed_parts = quanpin_pick(env, word, tree) end
-+            local pure_en, mixed_parts, neural_parts, direct_locked, neural_locked
++            local pure_en, mixed_parts, plan_str, direct_locked
 +            if is_quanpin then
-+                pure_en, mixed_parts, neural_parts, direct_locked, neural_locked = quanpin_pick(env, word, tree)
++                pure_en, mixed_parts, plan_str, direct_locked = quanpin_pick(env, word, tree)
++            end
++            if plan_str and plan_str ~= "" then
++                ctx:set_property("nova_mixed_plan", plan_str)
 +            end
              if mixed_parts then
                  local top, new_tree = build_mixed_tree(env, ctx, code, mixed_parts, tree)
 +                if direct_locked and #direct_locked > 0 then
 +                    env.locked_en = { raw = word, spans = direct_locked }
 +                end
-+                if neural_parts then
-+                    local mix_top, mix_tree = build_mixed_tree(env, ctx, code, neural_parts, tree)
-+                    if mix_top and mix_top ~= "" and mix_top ~= top then
-+                        local esc_tree = (mix_tree or ""):gsub("\n", "\29")
-+                        local meta = encode_locked_meta(word, neural_locked)
-+                        ctx:set_property("nova_mixed_candidates", top .. "\30" .. mix_top .. "\30" .. esc_tree .. "\30" .. meta)
-+                    end
-+                end
                  ctx:set_property("nova_tree", new_tree)
                  ctx:set_property("nova_tree_input", ctx.input)
                  yield(Candidate("english", seg._start, seg._end, top, ""))
-@@ -668,7 +1272,16 @@ local function func(input, env)
-                 if known and top ~= word then yield(Candidate("english", seg._start, seg._end, word, "")) end
+@@ -669,6 +1511,7 @@ local function func(input, env)
                  return
              end
-+            if neural_parts then
-+                local mix_top, mix_tree = build_mixed_tree(env, ctx, code, neural_parts, tree)
-+                if mix_top and mix_top ~= "" and mix_top ~= cand.text then
-+                    local esc_tree = (mix_tree or ""):gsub("\n", "\29")
-+                    local meta = encode_locked_meta(word, neural_locked)
-+                    ctx:set_property("nova_mixed_candidates", cand.text .. "\30" .. mix_top .. "\30" .. esc_tree .. "\30" .. meta)
-+                end
-+            end
              if pure_en then
 +                env.locked_en = nil
                  local alts = {}
