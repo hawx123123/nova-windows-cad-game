@@ -537,7 +537,7 @@ index 153952d..9c7f9b9 100644
  
  static void rime_nova_lm_finalize() {
 diff --git a/nova-schema/lua/nova_english.lua b/nova-schema/lua/nova_english.lua
-index 5f09851..ab242f1 100644
+index 5f09851..b0c2de5 100644
 --- a/nova-schema/lua/nova_english.lua
 +++ b/nova-schema/lua/nova_english.lua
 @@ -27,20 +27,85 @@ local quanpin = require("nova_quanpin")
@@ -701,7 +701,7 @@ index 5f09851..ab242f1 100644
          end
      end
      return blocks
-@@ -293,9 +367,438 @@ local function segment_chinese(env, cn_units)
+@@ -293,9 +367,440 @@ local function segment_chinese(env, cn_units)
      return blocks
  end
  
@@ -1077,14 +1077,14 @@ index 5f09851..ab242f1 100644
 +
 +    -- 合并连续中文音节与连续英文词（连续词典英文词之间自动补空格，如 cover letter / after effect / michael jordan）。
 +    local parts = {}
-+    local has_en, has_cn, has_non_oov_en = false, false, false
++    local has_en, has_cn, has_strong_dict4 = false, false, false
 +    for idx = #rev, 1, -1 do
 +        local seg = rev[idx]
 +        local c0 = raw_to_c[seg.r0] or 0
 +        local c1 = raw_to_c[seg.r1] or total_code_len
 +        if seg.mode == 2 then
 +            has_en = true
-+            if seg.en_kind ~= "oov" then has_non_oov_en = true end
++            if seg.en_kind == "dict" and #seg.raw >= 4 then has_strong_dict4 = true end
 +            if seg.tail then
 +                -- Forced right-boundary particle split (e.g. `用Git啊`, `发个PDF啊`)
 +                local split_c = math.max(c0, c1 - 2)
@@ -1116,7 +1116,9 @@ index 5f09851..ab242f1 100644
 +    end
 +
 +    if not has_en or not has_cn then return nil end
-+    if pure_single_typo and not has_non_oov_en then return nil end
++    -- 纯中文单键误敲保护（Track C 容错红线）：当全拼纠错已经用 1 次单键纠错（corr_cnt==1, bad_cnt==0）
++    -- 完整解出整句（如 biie/yiqii/naiinai/cantiing/denghuui/pegnyou/wamshang），仅在出现 >=4 字母真词典英文词时才覆盖！
++    if pure_single_typo and not has_strong_dict4 then return nil end
 +
 +    -- 保证 parts 的自然码边界严密覆盖 0 .. total_code_len
 +    parts[1].c0 = 0
@@ -1143,7 +1145,7 @@ index 5f09851..ab242f1 100644
      if #units < 2 then return nil end
      local spans, r, c = {}, 0, 0
      for i, u in ipairs(units) do
-@@ -512,38 +1015,970 @@ local function lexicon_run(env, units)
+@@ -512,38 +1017,976 @@ local function lexicon_run(env, units)
      return parts
  end
  
@@ -1918,12 +1920,18 @@ index 5f09851..ab242f1 100644
 +            local function emit_cn_chunk(sf, st, fallback_txt)
 +                if sf > st then return end
 +                local sc0, sc1 = cn_u[sf].c0, cn_u[st].c1
-+                -- Pure-Chinese sentence (no English anchors yet): preserve upstream GPT-2 text directly.
-+                if not has_direct_en then
-+                    local slice = upstream_slice(upstream, sc0, sc1)
-+                    if slice then
-+                        local t = {}
-+                        for _, b in ipairs(slice) do t[#t + 1] = b.text end
++                -- Pure-Chinese sentence OR confident (zero-orange-flag) BEFORE_EN slice:
++                -- preserve upstream GPT-2 beam=32 text directly (prevents right-blind Stage L2 from
++                -- degrading clean prefixes like `请把→清吧`, `这块→这会`, `老师→老是`, `我们在→我们再`!).
++                local up_sl = (not seen_en) and upstream_slice(upstream, sc0, sc1) or nil
++                if up_sl then
++                    local any_u = false
++                    local t = {}
++                    for _, b in ipairs(up_sl) do
++                        if b.uncertain then any_u = true end
++                        t[#t + 1] = b.text
++                    end
++                    if (not has_direct_en) or (not any_u) then
 +                        recs[#recs + 1] = string.format("C\31%d\31%d\31%s", sc0, sc1, table.concat(t))
 +                        return
 +                    end
@@ -2139,7 +2147,7 @@ index 5f09851..ab242f1 100644
  end
  
  -- 只有一块、覆盖整串的树：`标记\t起\t止\t键\t文字\t备选...`，格式见 nova_sentences 的树状候选一节。
-@@ -581,8 +2016,10 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+@@ -581,8 +2024,10 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
          texts[#texts + 1] = text
      end
  
@@ -2150,7 +2158,7 @@ index 5f09851..ab242f1 100644
              local seg_code = code:sub(p.c0 + 1, p.c1)
              local alts = {}
              if cursor ~= nil and cursor > p.c0 and cursor <= p.c1 then
-@@ -590,13 +2027,18 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+@@ -590,13 +2035,34 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
                  if cn_fb and cn_fb ~= p.en then alts[1] = cn_fb end
              end
              emit_block(p.c0, p.c1, seg_code, p.en, true, alts)
@@ -2160,21 +2168,35 @@ index 5f09851..ab242f1 100644
 -            local slice = upstream_slice(upstream, p.c0, p.c1)
 -            if slice then
 -                for _, b in ipairs(slice) do
--                    lines[#lines + 1] = b.line
--                    texts[#texts + 1] = b.text
-+            -- Always emit `p.text` directly (matching `cands[1]` in `nova_mixed_plan`) so
-+            -- poisoned `upstream_slice` never overrides clean Viterbi CN translation or
-+            -- desynchronizes Layer 2 GPT-2 `best_idx != 0` detection!
-+            if p.text and p.text ~= "" then
++            -- For BEFORE_EN (`not seen_en_tree`), reuse upstream GPT-2 slice when it has ZERO orange
++            -- uncertain ('u') flags (preserves `请把`/`这块`/`老师`/`我们在`); otherwise emit `p.text`
++            -- cleanly so Stage L2 rescues poisoned slices (`手法与`/`再逼`/`实用`/`瘦腿`)!
++            local clean_up_slice = nil
++            if not seen_en_tree then
++                local sl = upstream_slice(upstream, p.c0, p.c1)
++                if sl then
++                    local any_u = false
++                    for _, b in ipairs(sl) do
++                        if b.uncertain then any_u = true; break end
++                    end
++                    if not any_u then clean_up_slice = sl end
++                end
++            end
++            if clean_up_slice then
++                for _, b in ipairs(clean_up_slice) do
+                     lines[#lines + 1] = b.line
+                     texts[#texts + 1] = b.text
+                 end
++            elseif p.text and p.text ~= "" then
 +                local alts = {}
 +                if cursor ~= nil and cursor > p.c0 and cursor <= p.c1 then
 +                    alts = query_alts(env, p.code, p.text, 5)
-                 end
++                end
 +                emit_block(p.c0, p.c1, p.code, p.text, false, alts)
              else
                  local segs = p.cn_units and segment_chinese(env, p.cn_units) or nil
                  if segs and #segs > 0 then
-@@ -607,12 +2049,6 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
+@@ -607,12 +2073,6 @@ local function build_mixed_tree(env, ctx, code, parts, upstream_tree)
                          end
                          emit_block(sb.c0, sb.c1, sb.code, sb.text, false, alts)
                      end
@@ -2187,7 +2209,7 @@ index 5f09851..ab242f1 100644
                  end
              end
          end
-@@ -624,21 +2060,29 @@ end
+@@ -624,21 +2084,29 @@ end
  local function init(env)
      load_words()
      env.translator = Component.Translator(env.engine, "", "script_translator@translator")
@@ -2217,7 +2239,7 @@ index 5f09851..ab242f1 100644
          for cand in input:iter() do yield(cand) end
          return
      end
-@@ -649,15 +2093,25 @@ local function func(input, env)
+@@ -649,15 +2117,25 @@ local function func(input, env)
              first = cand
              local tree = ctx:get_property("nova_tree") or ""
              if chosen_in(tree) or cand.type == "date" or cand.type == "nova_phrase" then
@@ -2246,7 +2268,7 @@ index 5f09851..ab242f1 100644
                  ctx:set_property("nova_tree", new_tree)
                  ctx:set_property("nova_tree_input", ctx.input)
                  yield(Candidate("english", seg._start, seg._end, top, ""))
-@@ -669,6 +2123,7 @@ local function func(input, env)
+@@ -669,6 +2147,7 @@ local function func(input, env)
                  return
              end
              if pure_en then
