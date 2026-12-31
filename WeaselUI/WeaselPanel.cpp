@@ -1675,9 +1675,14 @@ void WeaselPanel::_Reposition(bool adj) {
   }
   if (y < rcWorkArea.top)
     y = rcWorkArea.top;
-  m_inputPos.bottom = y;
+  if (!_GetUiRules().ui_classic_bar)
+    m_inputPos.bottom = y;
   SetWindowPos(m_hWnd, HWND_TOPMOST, x, y, 0, 0,
                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+  if (m_in_server && !m_preview_mode && ::IsWindowVisible(m_hWnd)) {
+    ::SetWindowPos(m_hWnd, HWND_TOPMOST, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+  }
 }
 
 static HBITMAP CopyDCToBitmap(HDC hDC, LPRECT lpRect) {

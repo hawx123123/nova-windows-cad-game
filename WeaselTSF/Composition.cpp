@@ -437,8 +437,10 @@ bool WeaselTSF::_QueryCompositionPositionSync(TfEditCookie ec,
   // Nova: keep the position taken when this input started, inline or not.
   // Without inline preedit the composition is empty, so its start is still
   // the caret where this input began.
+  // In CAD and games, never lock a stale first-key position across keys
+  // (MTEXT / animated game chat boxes often update their caret 1-2 frames late).
   const bool fixed = pComposition != nullptr;
-  if (fixed && _inputRcSet && !isCad) {
+  if (fixed && _inputRcSet && !isCad && !gameOverlay) {
     _SetCompositionPosition(_inputRc);
     return true;
   }
@@ -469,15 +471,16 @@ bool WeaselTSF::_QueryCompositionPositionSync(TfEditCookie ec,
   };
   auto is_corner_point = [&](const RECT& r) -> bool {
     if ((gameOverlay || isCad) && hasWr) {
-      if (std::abs(r.left - wr.left) <= 8 && std::abs(r.top - wr.top) <= 8)
+      const LONG tol = gameOverlay ? 24 : 8;
+      if (std::abs(r.left - wr.left) <= tol && std::abs(r.top - wr.top) <= tol)
         return true;
       if (r.left == 0 && r.top == 0)
         return true;
-      if (hasViewWr && std::abs(r.left - viewWr.left) <= 8 &&
-          std::abs(r.top - viewWr.top) <= 8)
+      if (hasViewWr && std::abs(r.left - viewWr.left) <= tol &&
+          std::abs(r.top - viewWr.top) <= tol)
         return true;
-      if (hasFocusWr && std::abs(r.left - focusWr.left) <= 8 &&
-          std::abs(r.top - focusWr.top) <= 8)
+      if (hasFocusWr && std::abs(r.left - focusWr.left) <= tol &&
+          std::abs(r.top - focusWr.top) <= tol)
         return true;
     }
     if (!hasWr || r.bottom > r.top || r.right > r.left)
@@ -487,21 +490,22 @@ bool WeaselTSF::_QueryCompositionPositionSync(TfEditCookie ec,
             std::abs(r.top - wr.bottom) <= 2);
   };
 
-  // AutoCAD / ZWCAD / GstarCAD MTEXT & legacy MFC editors update the real
-  // caret via IMM32 (ImmSetCompositionWindow) or Win32 Caret (GUITHREADINFO /
-  // GetCaretPos), while CUAS GetTextExt often returns a stale viewport-origin
-  // coordinate. Prefer real IMM32 / Win32 caret first in CAD apps!
-  if (isCad) {
-    RECT cadRc = {};
-    const char* cadSrc = nullptr;
-    if ((focusWnd && TryGetImm32CaretRect(focusWnd, &cadRc) &&
-         in_window(cadRc) && !is_corner_point(cadRc)) ||
+  // AutoCAD / ZWCAD / GstarCAD MTEXT AND legacy/DX/Unity/UE PC games (WoW,
+  // LoL, FFXIV, DNF, Genshin...) update the real caret via IMM32
+  // (ImmSetCompositionWindow / ImmSetCandidateWindow) or Win32 Caret
+  // (GUITHREADINFO / GetCaretPos), while CUAS GetTextExt often returns a stale
+  // viewport-origin coordinate. Prefer real IMM32 / Win32 caret first!
+  if (isCad || gameOverlay) {
+    RECT appRc = {};
+    const char* appSrc = nullptr;
+    if ((focusWnd && TryGetImm32CaretRect(focusWnd, &appRc) &&
+         in_window(appRc) && !is_corner_point(appRc)) ||
         (viewWnd && viewWnd != focusWnd &&
-         TryGetImm32CaretRect(viewWnd, &cadRc) && in_window(cadRc) &&
-         !is_corner_point(cadRc))) {
-      cadSrc = "cad_imm32";
+         TryGetImm32CaretRect(viewWnd, &appRc) && in_window(appRc) &&
+         !is_corner_point(appRc))) {
+      appSrc = isCad ? "cad_imm32" : "game_imm32";
     }
-    if (!cadSrc) {
+    if (!appSrc) {
       GUITHREADINFO gti = {};
       gti.cbSize = sizeof(gti);
       if (::GetGUIThreadInfo(::GetCurrentThreadId(), &gti) && gti.hwndCaret &&
@@ -512,28 +516,28 @@ bool WeaselTSF::_QueryCompositionPositionSync(TfEditCookie ec,
         if (in_window(r) && !is_corner_point(r)) {
           if (r.bottom <= r.top)
             r.bottom = r.top + 22;
-          cadRc = r;
-          cadSrc = "cad_gti";
+          appRc = r;
+          appSrc = isCad ? "cad_gti" : "game_gti";
         }
       }
     }
-    if (!cadSrc && focusWnd) {
+    if (!appSrc && focusWnd) {
       POINT pt = {};
       if (::GetCaretPos(&pt) && !(pt.x <= 2 && pt.y <= 2)) {
         ::ClientToScreen(focusWnd, &pt);
         RECT r = {pt.x, pt.y, pt.x + 1, pt.y + 22};
         if (in_window(r) && !is_corner_point(r)) {
-          cadRc = r;
-          cadSrc = "cad_caret";
+          appRc = r;
+          appSrc = isCad ? "cad_caret" : "game_caret";
         }
       }
     }
-    if (cadSrc) {
+    if (appSrc) {
       nova_diag::LogIfChanged(
-          "tsf.pos", cadSrc,
-          nova_diag::Format("rc=(%ld,%ld,%ld,%ld)", cadRc.left, cadRc.top,
-                            cadRc.right, cadRc.bottom));
-      _SetCompositionPosition(cadRc);
+          "tsf.pos", appSrc,
+          nova_diag::Format("rc=(%ld,%ld,%ld,%ld)", appRc.left, appRc.top,
+                            appRc.right, appRc.bottom));
+      _SetCompositionPosition(appRc);
       return true;
     }
   }
