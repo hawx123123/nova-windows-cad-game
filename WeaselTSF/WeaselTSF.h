@@ -322,11 +322,13 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   // CAD & Game per-app profile, Game Chat Gate, and safe overlay anchor.
   void _RefreshAppProfile();
   bool _IsGameForceOverlay() const;
+  bool _DetectGameTextInputActive(RECT* outRc = nullptr);
   void _SetSessionAsciiMode(bool ascii);
   RECT _BuildGameSafeAnchorRect(HWND refWnd) const;
   nova::AppRulesConfig _appRules;
   nova::AppKind _appKind = nova::AppKind::kNormal;
   ULONGLONG _appRulesTick = 0;
   bool _gameChatOpen = false;
+  bool _gameChatAutoUnlocked = false;
   ULONGLONG _gameChatOpenTick = 0;
 };

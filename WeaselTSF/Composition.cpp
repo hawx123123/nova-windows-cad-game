@@ -1311,3 +1311,200 @@ void WeaselTSF::_SyncSurroundingContext(ITfContext* pContext) {
   }
   m_client.StageSurroundingText(payload);
 }
+
+class CProbeGameCaretEditSession : public CEditSession {
+ public:
+  CProbeGameCaretEditSession(com_ptr<WeaselTSF> pTextService,
+                             com_ptr<ITfContext> pContext)
+      : CEditSession(pTextService, pContext) {}
+
+  STDMETHODIMP DoEditSession(TfEditCookie ec) override {
+    if (!_pContext)
+      return S_OK;
+    TF_STATUS st = {};
+    if (SUCCEEDED(_pContext->GetStatus(&st)) &&
+        (st.dwDynamicFlags & TS_SD_READONLY)) {
+      return S_OK;
+    }
+    com_ptr<ITfContextView> pView;
+    if (_pContext->GetActiveView(&pView) != S_OK || !pView)
+      return S_OK;
+    pView->GetWnd(&viewWnd);
+    TF_SELECTION sel = {};
+    ULONG nSel = 0;
+    if (_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &nSel) !=
+            S_OK ||
+        nSel == 0 || !sel.range) {
+      return S_OK;
+    }
+    com_ptr<ITfRange> pRange;
+    pRange.Attach(sel.range);
+    pRange->Collapse(ec, TF_ANCHOR_START);
+    BOOL fClipped = FALSE;
+    RECT r = {};
+    if (pView->GetTextExt(ec, pRange, &r, &fClipped) == S_OK &&
+        r.bottom > r.top && (r.bottom - r.top) <= 96) {
+      rc = r;
+      ok = true;
+    }
+    return S_OK;
+  }
+
+  bool ok = false;
+  RECT rc = {};
+  HWND viewWnd = NULL;
+};
+
+bool WeaselTSF::_DetectGameTextInputActive(RECT* outRc) {
+  HWND focusWnd = ::GetFocus();
+  HWND viewWnd = NULL;
+  com_ptr<ITfContext> pContext;
+  if (_pThreadMgr) {
+    com_ptr<ITfDocumentMgr> pDocMgr;
+    if (_pThreadMgr->GetFocus(&pDocMgr) == S_OK && pDocMgr &&
+        pDocMgr->GetTop(&pContext) == S_OK && pContext) {
+      com_ptr<ITfContextView> pView;
+      if (pContext->GetActiveView(&pView) == S_OK && pView) {
+        pView->GetWnd(&viewWnd);
+      }
+    }
+  }
+  HWND refWnd = NULL;
+  if (viewWnd)
+    refWnd = ::GetAncestor(viewWnd, GA_ROOT);
+  if (!refWnd && focusWnd)
+    refWnd = ::GetAncestor(focusWnd, GA_ROOT);
+  if (!refWnd)
+    refWnd = ::GetForegroundWindow();
+
+  RECT wr = {};
+  const bool hasWr = refWnd && ::GetWindowRect(refWnd, &wr) &&
+                     (wr.right > wr.left) && (wr.bottom > wr.top);
+  RECT viewWr = {};
+  const bool hasViewWr = viewWnd && ::GetWindowRect(viewWnd, &viewWr) &&
+                         (viewWr.right > viewWr.left) &&
+                         (viewWr.bottom > viewWr.top);
+  RECT focusWr = {};
+  const bool hasFocusWr = focusWnd && ::GetWindowRect(focusWnd, &focusWr) &&
+                          (focusWr.right > focusWr.left) &&
+                          (focusWr.bottom > focusWr.top);
+
+  auto is_valid_game_caret = [&](const RECT& r) -> bool {
+    if (r.left == 0 && r.top == 0 && r.right == 0 && r.bottom == 0)
+      return false;
+    if (r.left <= -10000 || r.top <= -10000 || r.left >= 30000 ||
+        r.top >= 30000)
+      return false;
+    const LONG h = r.bottom - r.top;
+    if (h < 0 || h > 96)
+      return false;
+    if (hasWr) {
+      constexpr LONG kMargin = 64;
+      if (r.left < wr.left - kMargin || r.left > wr.right + kMargin ||
+          r.top < wr.top - kMargin || r.top > wr.bottom + kMargin) {
+        return false;
+      }
+      constexpr LONG kCornerTol = 24;
+      if (std::abs(r.left - wr.left) <= kCornerTol &&
+          std::abs(r.top - wr.top) <= kCornerTol) {
+        return false;
+      }
+    }
+    if (r.left == 0 && r.top == 0)
+      return false;
+    if (hasViewWr && std::abs(r.left - viewWr.left) <= 24 &&
+        std::abs(r.top - viewWr.top) <= 24) {
+      return false;
+    }
+    if (hasFocusWr && std::abs(r.left - focusWr.left) <= 24 &&
+        std::abs(r.top - focusWr.top) <= 24) {
+      return false;
+    }
+    return true;
+  };
+
+  RECT foundRc = {};
+  const char* src = nullptr;
+  HWND parentFocus = focusWnd ? ::GetParent(focusWnd) : NULL;
+
+  // 1. IMM32 active composition/candidate caret (Dota 2 / CS2 / WoW / LoL / DX)
+  if ((focusWnd && TryGetImm32CaretRect(focusWnd, &foundRc) &&
+       is_valid_game_caret(foundRc)) ||
+      (viewWnd && viewWnd != focusWnd &&
+       TryGetImm32CaretRect(viewWnd, &foundRc) &&
+       is_valid_game_caret(foundRc)) ||
+      (parentFocus && parentFocus != focusWnd && parentFocus != viewWnd &&
+       TryGetImm32CaretRect(parentFocus, &foundRc) &&
+       is_valid_game_caret(foundRc))) {
+    src = "game_auto_imm32";
+  }
+
+  // 2. Win32 blinking caret via GetGUIThreadInfo
+  if (!src) {
+    GUITHREADINFO gti = {};
+    gti.cbSize = sizeof(gti);
+    if (::GetGUIThreadInfo(::GetCurrentThreadId(), &gti) && gti.hwndCaret &&
+        !(gti.rcCaret.left <= 2 && gti.rcCaret.top <= 2)) {
+      RECT r = gti.rcCaret;
+      ::MapWindowPoints(gti.hwndCaret, HWND_DESKTOP,
+                        reinterpret_cast<LPPOINT>(&r), 2);
+      if (r.bottom <= r.top)
+        r.bottom = r.top + 22;
+      if (is_valid_game_caret(r)) {
+        foundRc = r;
+        src = "game_auto_gti";
+      }
+    }
+  }
+
+  // 3. Win32 GetCaretPos on focused HWND
+  if (!src && focusWnd) {
+    POINT pt = {};
+    if (::GetCaretPos(&pt) && !(pt.x <= 2 && pt.y <= 2)) {
+      ::ClientToScreen(focusWnd, &pt);
+      RECT r = {pt.x, pt.y, pt.x + 1, pt.y + 22};
+      if (is_valid_game_caret(r)) {
+        foundRc = r;
+        src = "game_auto_caret";
+      }
+    }
+  }
+
+  // 4. MSAA OBJID_CARET (Chromium/Panorama/WPF/Qt overlays)
+  if (!src) {
+    if ((focusWnd && TryGetAccessibleCaretRect(focusWnd, &foundRc) &&
+         is_valid_game_caret(foundRc)) ||
+        (viewWnd && viewWnd != focusWnd &&
+         TryGetAccessibleCaretRect(viewWnd, &foundRc) &&
+         is_valid_game_caret(foundRc))) {
+      src = "game_auto_acc";
+    }
+  }
+
+  // 5. TSF read-only GetTextExt probe (zero mutation, rejects read-only contexts)
+  if (!src && pContext) {
+    com_ptr<CProbeGameCaretEditSession> pProbe;
+    pProbe.Attach(new CProbeGameCaretEditSession(this, pContext));
+    HRESULT hr = E_FAIL;
+    HRESULT hrSession = pContext->RequestEditSession(
+        _tfClientId, pProbe, TF_ES_SYNC | TF_ES_READ, &hr);
+    if (hrSession == S_OK && SUCCEEDED(hr) && pProbe->ok &&
+        is_valid_game_caret(pProbe->rc)) {
+      foundRc = pProbe->rc;
+      src = "game_auto_tsf";
+    }
+  }
+
+  if (!src)
+    return false;
+
+  if (foundRc.bottom <= foundRc.top)
+    foundRc.bottom = foundRc.top + 22;
+  nova_diag::LogIfChanged(
+      "tsf.game_caret", src,
+      nova_diag::Format("rc=(%ld,%ld,%ld,%ld)", foundRc.left, foundRc.top,
+                        foundRc.right, foundRc.bottom));
+  if (outRc)
+    *outRc = foundRc;
+  return true;
+}

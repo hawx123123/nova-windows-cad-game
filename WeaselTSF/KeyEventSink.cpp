@@ -142,19 +142,38 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
 
   // Game Chat Gate: lock pure English during combat (and block Shift/Caps from
   // accidentally toggling Chinese while sprinting/crouching); unlock Chinese
-  // ONLY after pressing configured chat open key (Enter / Y / T / U), and
-  // auto-relock English on Enter (send) or Esc (cancel).
+  // automatically when a live text-input caret is detected (e.g. mouse-clicked
+  // lobby chat in Dota 2 / CS2 / WoW) OR after pressing configured chat open
+  // key (Enter / Y / T / U), and auto-relock English on Enter (send), Esc
+  // (cancel), or when leaving the auto-detected text box.
   if (_appKind == nova::AppKind::kGame && _appRules.game_enabled &&
       _appRules.game_chat_gate != nova::GameChatGate::kOff) {
+    const bool isTypingKey = isKeyDown && !hasCtrlAltWin &&
+                             !IsShiftKey(wParam) && !IsOtherModifier(wParam) &&
+                             wParam != VK_ESCAPE && wParam != VK_RETURN;
     if (!_gameChatOpen) {
-      if (isKeyDown && !isRepeat && !hasCtrlAltWin &&
-          nova::IsGameChatOpenKey(wParam, _appRules.game_chat_gate)) {
-        _gameChatOpen = true;
-        _gameChatOpenTick = ::GetTickCount64();
-        _SetSessionAsciiMode(false);
+      if (_appRules.game_auto_caret_unlock && isTypingKey) {
+        RECT liveRc = {};
+        if (_DetectGameTextInputActive(&liveRc)) {
+          _gameChatOpen = true;
+          _gameChatAutoUnlocked = true;
+          _gameChatOpenTick = ::GetTickCount64();
+          _SetSessionAsciiMode(false);
+          _SetCompositionPosition(liveRc);
+          // Fall through so even the very first letter enters Chinese!
+        }
       }
-      *pfEaten = FALSE;
-      return;
+      if (!_gameChatOpen) {
+        if (isKeyDown && !isRepeat && !hasCtrlAltWin &&
+            nova::IsGameChatOpenKey(wParam, _appRules.game_chat_gate)) {
+          _gameChatOpen = true;
+          _gameChatAutoUnlocked = false;
+          _gameChatOpenTick = ::GetTickCount64();
+          _SetSessionAsciiMode(false);
+        }
+        *pfEaten = FALSE;
+        return;
+      }
     } else {
       const bool pastOpenDebounce =
           (::GetTickCount64() - _gameChatOpenTick) >= 120;
@@ -163,6 +182,7 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
         if (_status.composing || _IsComposing())
           m_client.ClearComposition();
         _gameChatOpen = false;
+        _gameChatAutoUnlocked = false;
         _SetSessionAsciiMode(true);
         *pfEaten = FALSE;
         return;
@@ -170,9 +190,22 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
       if (isKeyDown && !hasCtrlAltWin && !hasShift && wParam == VK_RETURN &&
           !_status.composing && !_IsComposing() && pastOpenDebounce) {
         _gameChatOpen = false;
+        _gameChatAutoUnlocked = false;
         _SetSessionAsciiMode(true);
         *pfEaten = FALSE;
         return;
+      }
+      if (_gameChatAutoUnlocked && !_status.composing && !_IsComposing() &&
+          isTypingKey && !isRepeat) {
+        RECT liveRc = {};
+        if (!_DetectGameTextInputActive(&liveRc)) {
+          _gameChatOpen = false;
+          _gameChatAutoUnlocked = false;
+          _SetSessionAsciiMode(true);
+          *pfEaten = FALSE;
+          return;
+        }
+        _SetCompositionPosition(liveRc);
       }
     }
   }

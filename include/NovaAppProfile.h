@@ -54,6 +54,7 @@ struct AppRulesConfig {
 
   bool game_enabled = true;
   GameChatGate game_chat_gate = GameChatGate::kEnterYTU;
+  bool game_auto_caret_unlock = true;
   bool game_force_overlay = true;
   int game_anchor_bottom_pct = 12;
   bool game_always_safe_anchor = false;
@@ -335,6 +336,10 @@ inline void EnsureDefaultConfigFile(const std::wstring& path) {
       ";            enter_only  (only Enter opens chat Chinese)\r\n"
       ";            off         (disable game chat gate)\r\n"
       "chat_gate=enter_y_t_u\r\n"
+      "; Automatically unlock Chinese in games whenever a live text caret is detected\r\n"
+      "; (IMM32 / Win32 Caret / MSAA / TSF GetTextExt) — allows mouse-clicking lobby chat\r\n"
+      "; boxes without pressing Enter/Y first, and auto-relocks English when leaving chat\r\n"
+      "auto_caret_unlock=1\r\n"
       "; Force safe topmost non-activating overlay in games (zero D3D/Vulkan DLL injection)\r\n"
       "force_overlay=1\r\n"
       "; Bottom-center fallback anchor distance from monitor bottom (5..40 percent)\r\n"
@@ -441,7 +446,9 @@ inline AppRulesConfig LoadAppRulesConfig(bool allow_create = false) {
           cfg.game_chat_gate = GameChatGate::kEnterYU;
         else
           cfg.game_chat_gate = GameChatGate::kEnterYTU;
-      } else if (key == "force_overlay")
+      } else if (key == "auto_caret_unlock")
+        cfg.game_auto_caret_unlock = bool_val;
+      else if (key == "force_overlay")
         cfg.game_force_overlay = bool_val;
       else if (key == "safe_anchor_bottom_pct") {
         int pct = std::atoi(val.c_str());

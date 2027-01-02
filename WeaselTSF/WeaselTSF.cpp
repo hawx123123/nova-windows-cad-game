@@ -235,6 +235,7 @@ STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
 STDMETHODIMP WeaselTSF::OnKillThreadFocus() {
   try {
     _gameChatOpen = false;
+    _gameChatAutoUnlocked = false;
     _AbortComposition();
   } catch (...) {
   }

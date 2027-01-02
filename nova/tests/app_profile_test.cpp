@@ -82,7 +82,8 @@ int main() {
   assert(!nova::ShouldCadSuppressPopup("qiang", cfg));
   assert(!nova::ShouldCadSuppressPopup("zhongxinxian", cfg));
 
-  // 4. Game Chat Gate keys
+  // 4. Game Chat Gate keys & auto-caret unlock default
+  assert(cfg.game_auto_caret_unlock);
   assert(nova::IsGameChatOpenKey(VK_RETURN, nova::GameChatGate::kEnterYTU));
   assert(nova::IsGameChatOpenKey('Y', nova::GameChatGate::kEnterYTU));
   assert(nova::IsGameChatOpenKey('T', nova::GameChatGate::kEnterYTU));
